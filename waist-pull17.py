@@ -98,6 +98,644 @@ AUTO_CENTER_BLINK_COUNT    = 5      # number of on/off cycles
 AUTO_CENTER_BLINK_INTERVAL = 500    # milliseconds (half on, half off = 2 × 500)
 
 
+# ---------- curve pull (two user-drawn curves pulled towards each other) ----------
+PULL_METHODS = [
+    "Box squeeze (original)",
+    "Curve pull (two curves)",
+]
+
+CURVE_SUB = 48          # smoothness: samples between two neighbouring pull lines
+CURVE_HIT_TOLERANCE = 10  # pixels: max distance for double-click to hit a curve/pull segment
+
+
+def hermite_curve(P, a):
+    """Smooth curve through the dots P ((n,2) array) evaluated at the
+    fractional dot positions a (0 = first dot, n-1 = last dot). Cubic Hermite
+    with chord-length tangents (a non-uniform Catmull-Rom): it passes exactly
+    through every dot and does not loop when dots are unevenly spaced."""
+    P = np.asarray(P, dtype=np.float64).reshape(-1, 2)
+    a = np.asarray(a, dtype=np.float64)
+    n = len(P)
+    if n == 1:
+        return np.repeat(P, a.size, axis=0).reshape(a.shape + (2,))
+    a = np.clip(a, 0.0, n - 1.0)
+    seg = np.maximum(np.hypot(*np.diff(P, axis=0).T), 1e-6)
+    tau = np.concatenate([[0.0], np.cumsum(seg)])
+    m = np.zeros_like(P)
+    if n > 2:
+        m[1:-1] = (P[2:] - P[:-2]) / (tau[2:] - tau[:-2])[:, None]
+    m[0] = (P[1] - P[0]) / seg[0]
+    m[-1] = (P[-1] - P[-2]) / seg[-1]
+    i = np.minimum(np.floor(a).astype(np.int64), n - 2)
+    lam = (a - i)[..., None]
+    hh = seg[i][..., None]
+    l2 = lam * lam
+    l3 = l2 * lam
+    return ((2 * l3 - 3 * l2 + 1) * P[i] + (l3 - 2 * l2 + lam) * hh * m[i]
+            + (-2 * l3 + 3 * l2) * P[i + 1] + (l3 - l2) * hh * m[i + 1])
+
+
+EDGE_HOLD = 0.12        # default "edge hold" (fraction of the pull line's length)
+
+
+def pull_profile_hp(x, hp, reach, hold=0.0):
+    """Backward map across a pull line, in units of the line's length with
+    0.5 = the middle of the line (0.5 = where each curve sits).
+
+    x    : distance of the OUTPUT pixel from the middle (0 .. 0.5+reach)
+    hp   : where the curve ends up, as a distance from the middle (0.5 = not
+           moved, smaller = pulled closer); may differ per pixel
+    hold : width (same units) of a band just outside the curve that moves
+           rigidly WITH the curve, so a silhouette lying slightly outside the
+           dots is pulled as far as the dots themselves
+    Returns the distance from the middle the pixel is taken from.
+
+    Inside the curve everything is compressed evenly; in the hold band the
+    content is translated; beyond it a smooth, monotone taper returns to the
+    identity at the end of the reach."""
+    h = 0.5
+    R = h + reach
+    hp = np.clip(hp, 1e-3, h)
+    b = min(max(float(hold), 0.0), 0.6 * reach)
+    inner = x * (h / hp)
+    a1 = hp + b
+    span = np.maximum(R - a1, 1e-9)
+    s = (R - (h + b)) / span
+    m = np.minimum(1.0, 3.0 * s)            # keeps the taper monotone
+    tt = np.clip((x - a1) / span, 0.0, 1.0)
+    t2 = tt * tt
+    t3 = t2 * tt
+    taper = ((2 * t3 - 3 * t2 + 1) * (h + b) + (t3 - 2 * t2 + tt) * span * m
+             + (-2 * t3 + 3 * t2) * R + (t3 - t2) * span * m)
+    g = np.where(x <= hp, inner, np.where(x <= a1, h + (x - hp), taper))
+    return np.where(x >= R, x, g)
+
+
+def pull_profile_inverse_hp(xs, hp, reach, hold=0.0):
+    """Where does the content that sits at distance xs (from the middle of a
+    line) end up? Inverse of pull_profile_hp (monotone, so bisection)."""
+    R = 0.5 + reach
+    xs = np.asarray(xs, dtype=np.float64)
+    lo = np.zeros_like(xs)
+    hi = np.full_like(lo, R)
+    for _ in range(45):
+        mid = 0.5 * (lo + hi)
+        up = pull_profile_hp(mid, hp, reach, hold) < xs
+        lo = np.where(up, mid, lo)
+        hi = np.where(up, hi, mid)
+    return np.where(xs >= R, xs, 0.5 * (lo + hi))
+
+
+def pull_profile(x, p, reach, hold=0.0):
+    """pull_profile_hp for 'p = fraction of each half-line that is closed'."""
+    return pull_profile_hp(x, 0.5 * (1.0 - np.asarray(p, dtype=np.float64)), reach, hold)
+
+
+def pull_profile_inverse(xs, p, reach, hold=0.0):
+    return pull_profile_inverse_hp(xs, 0.5 * (1.0 - np.asarray(p, dtype=np.float64)),
+                                   reach, hold)
+
+
+class CurveRig:
+    """Geometry of the two-curve pull, in image pixels.
+
+    A, B     : (n,2) dots of curve A / curve B
+    pairs    : list of (ia, ib) dot index pairs = the pull lines, sorted along
+               the body from one end to the other
+    waist_k  : index (in pairs) of the narrowest line
+    reach    : how far past each curve the warp reaches, as a fraction of the
+               pull line's own length
+    overrides: (side, i, j) dot-index spans whose PROJECTED curve part is
+               straightened towards the chord between the projected end dots
+               (blended with ov_w, set by the editor on every call)
+    hold     : width of the rigid band outside the curves (fraction of the
+               pull line's length)
+    top_pts, hip_pts : the T / H delimiter dots, in pixels. Each curve rolls
+               off to zero pull at ITS OWN T and H dot, so nothing outside
+               the T..H band on either side moves and the projected curve
+               terminates exactly on those dots.
+
+    The region between the first and the last pull line is covered by a
+    "ruled surface": at every position s along the body there is a straight
+    line from curve A to curve B (s = k is exactly the k-th pull line, in
+    between the line slides smoothly along both curves). A pixel is described
+    by (s, t): t = 0 on curve A, 1 on curve B. Pulling moves content along
+    these lines only, so every point of curve A travels along its own pull
+    line towards its partner on curve B, and vice versa.
+    """
+
+    def __init__(self, A, B, pairs, waist_k, reach, bias=0.5, top_pts=None,
+                 overrides=None, hold=0.0, hip_pts=None):
+        self.ok = False
+        self._cache = {}
+        self.ov_w = 0.0         # override-curve strength 0..1 (set by the editor)
+        self._ov = []
+        self.hold = 0.0
+        if len(pairs) < 2:
+            return
+        A = np.asarray(A, dtype=np.float64).reshape(-1, 2)
+        B = np.asarray(B, dtype=np.float64).reshape(-1, 2)
+        if len(A) < 2 or len(B) < 2:
+            return
+        K = len(pairs)
+        # Pull lines that share a dot (one dot paired with two or more dots on
+        # the other curve) would all start at exactly the same spot of that
+        # curve: the region between them collapses to a point, where the pull
+        # jumps from one line's direction/strength to the next. Open those
+        # fans up slightly along the curve instead (see _spread_shared).
+        ia = self._spread_shared([q[0] for q in pairs], len(A))
+        ib = self._spread_shared([q[1] for q in pairs], len(B))
+        sub = CURVE_SUB
+        sp = np.arange((K - 1) * sub + 1, dtype=np.float64) / sub
+        k = np.minimum(sp.astype(np.int64), K - 2)
+        f = sp - k
+        self.aS = ia[k] + f * (ia[k + 1] - ia[k])       # curve A dot position per sample
+        self.bS = ib[k] + f * (ib[k + 1] - ib[k])
+        self.SA = hermite_curve(A, self.aS)
+        self.SB = hermite_curve(B, self.bS)
+        self.D = self.SB - self.SA
+        # bias: 0 = pull centre on curve A, 1 = on curve B, 0.5 = middle.
+        # The ruled-surface "middle" line follows this bias so both sides
+        # close toward the circle-X rather than the geometric midpoint.
+        self.bias = float(np.clip(bias, 0.02, 0.98))
+        mid = (1.0 - self.bias) * self.SA + self.bias * self.SB
+        self.L = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(mid, axis=0).T))])
+        self.M = len(self.SA)
+        self.K = K
+        self.waist_k = int(min(max(waist_k, 0), K - 1))
+        self.Lw = float(self.L[self.waist_k * sub])
+        self.Lend = float(self.L[-1])
+        self.reach = float(reach)
+        self.hold = min(max(float(hold), 0.0), 0.6 * self.reach)
+        # Override curves: (side, first sample, last sample) of the part of
+        # curve A / B between two dots that gets flattened.
+        for side, i, j in (overrides or []):
+            par = self.aS if side == 'A' else self.bS
+            hit = np.nonzero((par >= min(i, j) - 1e-9) & (par <= max(i, j) + 1e-9))[0]
+            if hit.size >= 3:
+                self._ov.append((side, int(hit[0]), int(hit[-1])))
+        # T ("no pull above") and H ("no pull below") dots: hard per-side
+        # delimiters. The two T dots (and the two H dots) can sit at very
+        # different body positions (underarm vs. bust, hip vs. thigh), so each
+        # curve gets its own no-pull-above / no-pull-below body coordinate
+        # instead of one line through the dot mean. Outside its own T..H band
+        # a curve does not move at all: the projected curve terminates exactly
+        # on the T and H dots, and nothing beyond them is stretched. The
+        # sample INDICES (jtA..jhB) are kept too: the margin renderer uses the
+        # T/H segments as zero-displacement sources, so the pull cannot bleed
+        # past the delimiter lines (no background below the hip line).
+        self.LtA = self.LtB = 0.0
+        self.LhA = self.LhB = self.Lend
+        self.jtA = self.jtB = self.jhA = self.jhB = None
+        self.Lt = 0.0                      # single-line fallback (one T dot)
+        if top_pts is not None:
+            top_pts = np.asarray(top_pts, dtype=np.float64).reshape(-1, 2)
+            if len(top_pts) >= 2:
+                pA, pB = self._assign_sides(top_pts)
+                self.LtA, self.jtA = self._dot_on_curve(pA, self.SA)
+                self.LtB, self.jtB = self._dot_on_curve(pB, self.SB)
+                self.LtA = min(self.LtA, self.Lw)
+                self.LtB = min(self.LtB, self.Lw)
+                self.Lt = min(self.LtA, self.LtB)
+            elif len(top_pts) == 1:
+                mid_line = (1.0 - self.bias) * self.SA + self.bias * self.SB
+                d2 = np.sum((mid_line - top_pts[0]) ** 2, axis=1)
+                self.Lt = float(self.L[int(np.argmin(d2))])
+                self.Lt = min(self.Lt, self.Lw - 1e-3 * max(self.Lend, 1.0))
+                self.Lt = max(self.Lt, 0.0)
+                self.LtA = self.LtB = self.Lt
+        if hip_pts is not None:
+            hip_pts = np.asarray(hip_pts, dtype=np.float64).reshape(-1, 2)
+            if len(hip_pts) >= 2:
+                pA, pB = self._assign_sides(hip_pts)
+                self.LhA, self.jhA = self._dot_on_curve(pA, self.SA)
+                self.LhB, self.jhB = self._dot_on_curve(pB, self.SB)
+                self.LhA = max(self.LhA, self.Lw)
+                self.LhB = max(self.LhB, self.Lw)
+            elif len(hip_pts) == 1:
+                mid_line = (1.0 - self.bias) * self.SA + self.bias * self.SB
+                d2 = np.sum((mid_line - hip_pts[0]) ** 2, axis=1)
+                lh = float(self.L[int(np.argmin(d2))])
+                self.LhA = self.LhB = float(np.clip(lh, self.Lw, self.Lend))
+        lo = np.minimum(self.SA - self.reach * self.D, self.SB + self.reach * self.D)
+        hi = np.maximum(self.SA - self.reach * self.D, self.SB + self.reach * self.D)
+        self.bbox = (float(lo[:, 0].min()) - 2, float(lo[:, 1].min()) - 2,
+                     float(hi[:, 0].max()) + 2, float(hi[:, 1].max()) + 2)
+        self.ok = True
+
+    def _assign_sides(self, pts):
+        """Which of two delimiter dots belongs to curve A and which to B
+        (the assignment with the smaller total distance to the curves —
+        same rule as the T/H projection in the target-curve code)."""
+        dA = [float(np.min(np.hypot(*(self.SA - p).T))) for p in pts]
+        dB = [float(np.min(np.hypot(*(self.SB - p).T))) for p in pts]
+        if dA[0] + dB[1] <= dB[0] + dA[1]:
+            return pts[0], pts[1]
+        return pts[1], pts[0]
+
+    def _dot_on_curve(self, p, S):
+        """(body coordinate, sample index) of the surface sample on curve S
+        nearest to delimiter dot p. The dots snap onto the numbered dots, and
+        the dense sampling passes exactly through every dot position, so
+        this is the sample the dot itself occupies."""
+        j = int(np.argmin(np.sum((S - np.asarray(p, dtype=np.float64)) ** 2,
+                                 axis=1)))
+        return float(self.L[j]), j
+
+    def _clamp_delims(self, Lv, hpA, hpB):
+        """Hard T/H limits: outside a side's T..H band the curve does not
+        move — also against the override chords (the base envelope already
+        zeroes there; this guards the chord blend)."""
+        hpA = np.where((Lv < self.LtA) | (Lv > self.LhA), 0.5, hpA)
+        hpB = np.where((Lv < self.LtB) | (Lv > self.LhB), 0.5, hpB)
+        return hpA, hpB
+
+    SHARED_SPREAD = 0.35    # fan opening, in dot spacings either side of the shared dot
+
+    @classmethod
+    def _spread_shared(cls, idx, n_dots):
+        """idx: the dot index each pull line uses on one curve, in line order.
+        Lines that use the SAME dot are moved apart along the curve, evenly
+        within +-SHARED_SPREAD of that dot (never past the curve's ends, and
+        not far enough to reach the neighbouring dots' lines), so the pull
+        changes continuously along the curve where a fan of lines meets it.
+        Dots used by only one line stay exactly where they are."""
+        idx = np.asarray(idx, dtype=np.float64)
+        out = idx.copy()
+        K = len(idx)
+        i = 0
+        while i < K:
+            j = i
+            while j + 1 < K and idx[j + 1] == idx[i]:
+                j += 1
+            m = j - i + 1
+            if m >= 2:
+                c = float(idx[i])
+                descending = (i > 0 and idx[i - 1] > c) or (j + 1 < K and idx[j + 1] < c)
+                lo = max(c - cls.SHARED_SPREAD, 0.0)
+                hi = min(c + cls.SHARED_SPREAD, n_dots - 1.0)
+                out[i:j + 1] = np.linspace(hi, lo, m) if descending else np.linspace(lo, hi, m)
+            i = j + 1
+        return out
+
+    # --- where is a pixel in the (s, t) frame? ---
+    def _locate_flat(self, px, py):
+        SA, D, M = self.SA, self.D, self.M
+        x0, y0, x1, y1 = self.bbox
+        idx = np.nonzero((px >= x0) & (px <= x1) & (py >= y0) & (py <= y1))[0]
+        empty = dict(idx=idx[:0], t=np.zeros(0), Dx=np.zeros(0), Dy=np.zeros(0),
+                     Lv=np.zeros(0), jf=np.zeros(0))
+        if idx.size == 0:
+            return empty
+        qx = px[idx]
+        qy = py[idx]
+
+        def f(j):
+            return D[j, 0] * (qy - SA[j, 1]) - D[j, 1] * (qx - SA[j, 0])
+
+        f0 = f(np.zeros(idx.size, dtype=np.int64))
+        fe = f(np.full(idx.size, M - 1, dtype=np.int64))
+        sg = np.where(f0 > 0, 1.0, np.where(f0 < 0, -1.0,
+                      np.where(fe > 0, -1.0, np.where(fe < 0, 1.0, 1.0))))
+        valid = (f0 * fe) <= 0
+        lo = np.zeros(idx.size, dtype=np.int64)
+        hi = np.full(idx.size, M - 1, dtype=np.int64)
+        for _ in range(int(np.ceil(np.log2(max(M, 2)))) + 1):
+            mid = (lo + hi) // 2
+            same = (f(mid) * sg) >= 0
+            lo = np.where(same, mid, lo)
+            hi = np.where(same, hi, mid)
+        hi = np.minimum(lo + 1, M - 1)
+        flo = f(lo)
+        fhi = f(hi)
+        den = flo - fhi
+        fr = np.where(np.abs(den) > 1e-12, flo / np.where(np.abs(den) > 1e-12, den, 1.0), 0.0)
+        fr = np.clip(fr, 0.0, 1.0)
+        Ax = SA[lo, 0] + fr * (SA[hi, 0] - SA[lo, 0])
+        Ay = SA[lo, 1] + fr * (SA[hi, 1] - SA[lo, 1])
+        Dx = D[lo, 0] + fr * (D[hi, 0] - D[lo, 0])
+        Dy = D[lo, 1] + fr * (D[hi, 1] - D[lo, 1])
+        d2 = np.maximum(Dx * Dx + Dy * Dy, 1e-9)
+        t = ((qx - Ax) * Dx + (qy - Ay) * Dy) / d2
+        Lv = self.L[lo] + fr * (self.L[hi] - self.L[lo])
+        keep = valid & (np.abs(t - 0.5) <= 0.5 + self.reach)
+        return dict(idx=idx[keep], t=t[keep], Dx=Dx[keep], Dy=Dy[keep], Lv=Lv[keep],
+                    jf=(lo + fr)[keep])
+
+    def locate(self, X, Y):
+        """(s, t) frame of every pixel (X, Y) that lies in the pull region.
+        Results for big pixel grids are remembered, because the frame does not
+        depend on the pull strength."""
+        X = np.asarray(X)
+        key = X.shape if (X.size > 50000 and X.ndim == 2) else None
+        if key is not None and key in self._cache:
+            return self._cache[key]
+        res = self._locate_flat(np.asarray(X, dtype=np.float64).ravel(),
+                                np.asarray(Y, dtype=np.float64).ravel())
+        if key is not None:
+            self._cache[key] = res
+        return res
+
+    def _env_one(self, Lv, Lt_ref, Lh_ref, profile):
+        """Pull strength (0..1) along the body for ONE side: 1 at the
+        narrowest line, 0 at/above that side's T dot and at/beyond its H
+        dot, with the chosen profile."""
+        up = max(self.Lw - Lt_ref, 1e-3 * self.Lend, 1e-6)
+        dn = max(Lh_ref - self.Lw, 1e-3 * self.Lend, 1e-6)
+        d = np.where(Lv <= self.Lw, (self.Lw - Lv) / up, (Lv - self.Lw) / dn)
+        env = profile(0.5 * (1.0 + np.cos(np.pi * np.clip(d, 0.0, 1.0))))
+        return np.where((Lv < Lt_ref) | (Lv > Lh_ref), 0.0, env)
+
+    def envelope_sides(self, Lv, profile):
+        """Per-side pull strength: the A and B curves each roll off to zero
+        at their OWN T and H dots."""
+        return (self._env_one(Lv, self.LtA, self.LhA, profile),
+                self._env_one(Lv, self.LtB, self.LhB, profile))
+
+    def envelope(self, Lv, profile):
+        """(Compatibility) mean of the two per-side envelopes."""
+        envA, envB = self.envelope_sides(Lv, profile)
+        return 0.5 * (envA + envB)
+
+    # --- the warp itself ---
+    # Frame helpers: t (0 = curve A, 1 = curve B) <-> a symmetric frame where
+    # the bias centre (circle-X) sits at 0.5.
+    def _to_sym(self, t):
+        c, eps = self.bias, 1e-6
+        return np.where(t <= c, 0.5 * t / max(c, eps),
+                        0.5 + 0.5 * (t - c) / max(1.0 - c, eps))
+
+    def _from_sym(self, s):
+        c = self.bias
+        return np.where(s <= 0.5, s * 2.0 * c, c + (s - 0.5) * 2.0 * (1.0 - c))
+
+    def _pull_hp(self, Lv, strength, profile, att):
+        """Where the curves end up (distance from the middle, 0.5 = unmoved).
+        Per-side: each curve rolls off to zero at its own T and H dots."""
+        p0 = PULL_CAP * float(np.tanh(strength / PULL_CAP))
+        envA, envB = self.envelope_sides(Lv, profile)
+        pA = np.clip(p0 * envA * att, 0.0, 0.99)
+        pB = np.clip(p0 * envB * att, 0.0, 0.99)
+        return 0.5 * (1.0 - pA), 0.5 * (1.0 - pB)
+
+    def _chords(self, strength, profile, atten_fn):
+        """Override curves: for each one, where the straight line between the
+        PROJECTED positions of its two end dots crosses every pull line in
+        between (as a 'where the curve should end up' value)."""
+        if not self._ov or self.ov_w <= 0.0:
+            return []
+        c = float(self.bias)
+        out = []
+        for side, j0, j1 in self._ov:
+            S = self.SA if side == 'A' else self.SB
+            Q = self._track_core(S[[j0, j1]], strength, profile, atten_fn, False)
+            E = Q[1] - Q[0]
+            En = float(np.hypot(E[0], E[1]))
+            if En < 1e-6:
+                continue
+            js = np.arange(j0, j1 + 1)
+            Aj = self.SA[js]
+            Dj = self.D[js]
+            den = Dj[:, 0] * E[1] - Dj[:, 1] * E[0]
+            sinang = np.abs(den) / np.maximum(np.hypot(Dj[:, 0], Dj[:, 1]) * En, 1e-12)
+            num = (Q[0, 0] - Aj[:, 0]) * E[1] - (Q[0, 1] - Aj[:, 1]) * E[0]
+            tch = np.where(sinang > 0.05, num / np.where(np.abs(den) > 1e-12, den, 1.0), np.nan)
+            if side == 'A':
+                hpc = 0.5 - tch / (2.0 * max(c, 1e-6))
+            else:
+                hpc = (tch - c) / (2.0 * max(1.0 - c, 1e-6))
+            out.append((side, j0, j1, np.clip(hpc, 0.02, 0.5)))
+        return out
+
+    def _blend_ov(self, jf, hpA, hpB, chords):
+        """Blend the per-side curve positions towards the override chords."""
+        w = float(np.clip(self.ov_w, 0.0, 1.0))
+        hpA = np.array(hpA, dtype=np.float64, copy=True)
+        hpB = np.array(hpB, dtype=np.float64, copy=True)
+        for side, j0, j1, hpc in chords:
+            inr = np.nonzero((jf >= j0) & (jf <= j1))[0]
+            if inr.size == 0:
+                continue
+            v = np.interp(jf[inr], np.arange(j0, j1 + 1), hpc)
+            good = ~np.isnan(v)
+            tgt = hpA if side == 'A' else hpB
+            ids = inr[good]
+            tgt[ids] = (1.0 - w) * tgt[ids] + w * v[good]
+        return hpA, hpB
+
+    def maps(self, X, Y, strength, profile, atten_fn=None):
+        """Backward map (see WarpEditor._warp_maps): the source coordinates
+        for destination pixels (X, Y). Content is pulled toward the bias
+        centre (circle-X): closer to one curve means more pull from the other.
+
+        Between the two curves the pull lines define the warp. Outside them
+        (the margin) the pull lines would run into each other wherever the
+        curves bend or several lines meet at one dot, so there the content is
+        moved like the nearest point of the projected curve instead (see
+        _apply_margin)."""
+        X = np.asarray(X)
+        Y = np.asarray(Y)
+        src_x = np.asarray(X, dtype=np.float64).ravel().copy()
+        src_y = np.asarray(Y, dtype=np.float64).ravel().copy()
+        grid = (X.ndim == 2 and X.size >= 20000)
+        loc = self.locate(X, Y)
+        idx = loc["idx"]
+        inner_flat = np.zeros(X.size, dtype=bool)
+        if idx.size:
+            att = atten_fn(src_x[idx], src_y[idx]) if atten_fn is not None else 1.0
+            hpA, hpB = self._pull_hp(loc["Lv"], strength, profile, att)
+            chords = self._chords(strength, profile, atten_fn)
+            if chords:
+                hpA, hpB = self._blend_ov(loc["jf"], hpA, hpB, chords)
+            hpA, hpB = self._clamp_delims(loc["Lv"], hpA, hpB)
+            t = loc["t"]
+            s = self._to_sym(t)
+            hps = np.where(s <= 0.5, hpA, hpB)
+            xx = np.abs(s - 0.5)
+            if grid:
+                sel = xx <= hps                     # between the (moved) curves
+            else:
+                sel = np.ones(idx.size, dtype=bool)
+            xs = pull_profile_hp(xx, hps, self.reach, 0.0 if grid else self.hold)
+            dt = self._from_sym(0.5 + np.sign(s - 0.5) * xs) - t
+            ii = idx[sel]
+            src_x[ii] += (dt * loc["Dx"])[sel]
+            src_y[ii] += (dt * loc["Dy"])[sel]
+            inner_flat[ii] = True
+        if grid:
+            self._apply_margin(src_x.reshape(X.shape), src_y.reshape(X.shape), X, Y,
+                               inner_flat.reshape(X.shape), strength, profile, atten_fn)
+        return src_x.reshape(X.shape), src_y.reshape(Y.shape)
+
+    def _apply_margin(self, sx, sy, X, Y, inner, strength, profile, atten_fn):
+        """Outside the moved curves: every pixel is moved like the nearest
+        point of the PROJECTED curve: rigidly for `hold` + the local pull
+        outside it, then fading out over at least 1.25x the local pull, so the
+        content outside cannot fold over itself or show the strip of body
+        the curve just left.
+
+        The T and H delimiter segments are added as ZERO-displacement sources:
+        every pixel beyond them (below the hip line / above the T line) has
+        its nearest source ON the delimiter instead of on a pulled curve
+        sample, so the margin there stays exactly where it is — the hard
+        delimiter rule, at any pull strength. Without this the nearest-curve-
+        point field lets the pull bleed past the hip line and the fill-from-
+        outside behaviour paints background below the hips."""
+        H, W = X.shape
+        if (abs(float(X[0, 1] - X[0, 0]) - 1.0) > 1e-6
+                or abs(float(Y[1, 0] - Y[0, 0]) - 1.0) > 1e-6):
+            return
+        ox, oy = int(round(float(X[0, 0]))), int(round(float(Y[0, 0])))
+        QA = self._track_core(self.SA, strength, profile, atten_fn, True)
+        QB = self._track_core(self.SB, strength, profile, atten_fn, True)
+        dA, dB = QA - self.SA, QB - self.SB
+        dmax = float(max(np.hypot(*dA.T).max(), np.hypot(*dB.T).max()))
+        Lmean = float(np.hypot(self.D[:, 0], self.D[:, 1]).mean())
+        # Deeper in the margin use the LARGEST pull found within ~0.3 line
+        # lengths along the curve: the strip a curve vacates is as deep as the
+        # strongest pull next to it, not as the pull at the nearest point.
+        step = max(float(np.hypot(*np.diff(QA, axis=0).T).mean()), 1e-3)
+        win = max(1, int(0.3 * Lmean / step))
+
+        def vmax(d):
+            mag = np.hypot(d[:, 0], d[:, 1])
+            out = d.copy()
+            for j in range(len(d)):
+                lo, hi = max(0, j - win), min(len(d), j + win + 1)
+                big = d[lo + int(np.argmax(mag[lo:hi]))]
+                # ...but never where the pull itself fades to nothing (the
+                # ends of the curves): there the margin must stay put.
+                g = min(1.0, mag[j] / max(0.25 * dmax, 1e-6))
+                out[j] = d[j] + g * (big - d[j])
+            return out
+
+        eA, eB = vmax(dA), vmax(dB)
+        hold_px = self.hold * Lmean
+        base_taper = max(self.reach * Lmean - hold_px, 4.0)
+        ext = hold_px + dmax + max(base_taper, 1.25 * dmax) + 3.0
+        allQ = np.vstack([QA, QB])
+        x0 = int(max(np.floor(allQ[:, 0].min() - ext) - ox, 0))
+        x1 = int(min(np.ceil(allQ[:, 0].max() + ext) - ox + 1, W))
+        y0 = int(max(np.floor(allQ[:, 1].min() - ext) - oy, 0))
+        y1 = int(min(np.ceil(allQ[:, 1].max() + ext) - oy + 1, H))
+        if x1 - x0 < 3 or y1 - y0 < 3:
+            return
+        bw, bh = x1 - x0, y1 - y0
+        mask = np.zeros((bh, bw), np.uint8)
+        dxi = np.zeros((bh, bw), np.float32)
+        dyi = np.zeros((bh, bw), np.float32)
+        exi = np.zeros((bh, bw), np.float32)
+        eyi = np.zeros((bh, bw), np.float32)
+        for Q, d, e in ((QA, dA, eA), (QB, dB, eB)):
+            pts = np.round(Q - [ox + x0, oy + y0]).astype(np.int32)
+            for k in range(len(pts) - 1):
+                p0 = (int(pts[k, 0]), int(pts[k, 1]))
+                p1 = (int(pts[k + 1, 0]), int(pts[k + 1, 1]))
+                cv2.line(mask, p0, p1, 255, 1)
+                cv2.line(dxi, p0, p1, float(d[k, 0]), 1)
+                cv2.line(dyi, p0, p1, float(d[k, 1]), 1)
+                cv2.line(exi, p0, p1, float(e[k, 0]), 1)
+                cv2.line(eyi, p0, p1, float(e[k, 1]), 1)
+        # T and H delimiter segments: hard limits. They act as ZERO-
+        # displacement field sources, so any pixel beyond them (below the hip
+        # line / above the T line) has its nearest source ON the delimiter
+        # instead of on a pulled curve sample above/below it — the margin
+        # there stays exactly where it is. The segments only touch the curves
+        # at their endpoint dots, where the displacement is already 0, so
+        # overwriting there is harmless. (cv2 clips to the field window.)
+        delims = []
+        if self.jtA is not None and self.jtB is not None:
+            delims.append((self.SA[self.jtA], self.SB[self.jtB]))
+        if self.jhA is not None and self.jhB is not None:
+            delims.append((self.SA[self.jhA], self.SB[self.jhB]))
+        for P0, P1 in delims:
+            a = (int(round(float(P0[0]) - ox - x0)), int(round(float(P0[1]) - oy - y0)))
+            b = (int(round(float(P1[0]) - ox - x0)), int(round(float(P1[1]) - oy - y0)))
+            cv2.line(mask, a, b, 255, 1)
+            cv2.line(dxi, a, b, 0.0, 1)
+            cv2.line(dyi, a, b, 0.0, 1)
+            cv2.line(exi, a, b, 0.0, 1)
+            cv2.line(eyi, a, b, 0.0, 1)
+        zy, zx = np.nonzero(mask)
+        if zy.size == 0:
+            return
+        dist, lab = cv2.distanceTransformWithLabels(
+            np.where(mask > 0, 0, 255).astype(np.uint8), cv2.DIST_L2, 5,
+            labelType=cv2.DIST_LABEL_PIXEL)
+        li = np.clip(lab - 1, 0, zy.size - 1)
+        beta = np.clip(dist / max(hold_px, 1.0), 0.0, 1.0)       # 0 at the edge -> 1 at `hold`
+        fx = (1.0 - beta) * dxi[zy, zx][li] + beta * exi[zy, zx][li]
+        fy = (1.0 - beta) * dyi[zy, zx][li] + beta * eyi[zy, zx][li]
+        dm = np.hypot(fx, fy)
+        Ltap = np.maximum(base_taper, 1.25 * dm)
+        # Rigid for `hold` + the pull itself (the strip the curve vacated is as
+        # deep as the pull, and must be filled from OUTSIDE the old edge),
+        # then a fade at least 1.25x as long as the pull.
+        w = np.clip(1.0 - (dist - hold_px - dm) / Ltap, 0.0, 1.0)
+        m = (~inner[y0:y1, x0:x1]) & (w > 0.0)
+        sx[y0:y1, x0:x1][m] -= (w * fx)[m]
+        sy[y0:y1, x0:x1][m] -= (w * fy)[m]
+
+    def track(self, P, strength, profile, atten_fn=None):
+        """Where do the source pixels P ((N,2)) end up after the pull?
+        Exact (no iteration over the image): each pixel only slides along
+        its own pull line. Uses the same bias centre, edge hold and override
+        curves as maps()."""
+        return self._track_core(P, strength, profile, atten_fn, True)
+
+    def _track_core(self, P, strength, profile, atten_fn, use_ov):
+        P = np.asarray(P, dtype=np.float64).reshape(-1, 2)
+        out = P.copy()
+        loc = self._locate_flat(P[:, 0].copy(), P[:, 1].copy())
+        idx = loc["idx"]
+        if idx.size == 0:
+            return out
+        t = loc["t"]
+        s = self._to_sym(t)
+        x = np.abs(s - 0.5)
+        sgn = np.where(s >= 0.5, 1.0, -1.0)
+        chords = self._chords(strength, profile, atten_fn) if use_ov else []
+        jf, Lv = loc["jf"], loc["Lv"]
+        base = P[idx]
+
+        def hp_at(att):
+            hpA, hpB = self._pull_hp(Lv, strength, profile, att)
+            if chords:
+                hpA, hpB = self._blend_ov(jf, hpA, hpB, chords)
+            hpA, hpB = self._clamp_delims(Lv, hpA, hpB)
+            return np.where(sgn < 0, hpA, hpB)
+
+        if atten_fn is None:
+            s_dest = 0.5 + sgn * pull_profile_inverse_hp(x, hp_at(1.0), self.reach, self.hold)
+        else:
+            # Protected zones weaken the pull depending on where the pixel ends
+            # up: solve "backward map(destination) = source" along the line.
+            R = 0.5 + self.reach
+            lo = np.zeros_like(x)
+            hi = np.full_like(x, R)
+            for _ in range(45):
+                mid = 0.5 * (lo + hi)
+                td = self._from_sym(0.5 + sgn * mid)
+                pos_x = base[:, 0] + (td - t) * loc["Dx"]
+                pos_y = base[:, 1] + (td - t) * loc["Dy"]
+                up = pull_profile_hp(mid, hp_at(atten_fn(pos_x, pos_y)),
+                                     self.reach, self.hold) < x
+                lo = np.where(up, mid, lo)
+                hi = np.where(up, hi, mid)
+            s_dest = 0.5 + sgn * np.where(x >= R, x, 0.5 * (lo + hi))
+        td = self._from_sym(s_dest)
+        out[idx] = base + np.stack([(td - t) * loc["Dx"], (td - t) * loc["Dy"]], axis=1)
+        return out
+
+    def inside_mask(self, X, Y):
+        """Boolean mask: is the pixel inside the pull region?"""
+        X = np.asarray(X)
+        loc = self.locate(X, Y)
+        m = np.zeros(X.size, dtype=bool)
+        m[loc["idx"]] = True
+        return m.reshape(X.shape)
+
+
 class WarpCanvas(QLabel):
     HANDLE_R = 9
     CENTER_R = 11
@@ -131,6 +769,7 @@ class WarpCanvas(QLabel):
         self.center_u = 0.5
         self.center_v = 0.5
         self.center_visible = True
+        self._center_user_set = False   # True once the user drags the circle-X
 
         self.guides_visible = True
         self.torso_center_visible = True   # waist<->hip diagonals shown by default
@@ -182,6 +821,32 @@ class WarpCanvas(QLabel):
         self.manual_center = None       # (u, v) final Centre-X on the line
         self._mdrag_t = None            # while dragging a red end dot: where the
         self._mdrag_sync = False        # Centre-X sits along the line / follows it
+
+        # Curve pull (two drawn curves pulled towards each other)
+        self.curve_mode = False
+        self.cA = []                    # dots of curve A, image-normalized
+        self.cB = []                    # dots of curve B
+        self.c_pairs = []               # pull lines: (dot index on A, dot index on B)
+        self.c_waist = None             # manual narrowest pull-line pair (None = auto)
+        self.c_waist_geom = None        # geometric narrowest endpoints in px ((2,2)), or None
+        self.c_state = 0                # see 'curve pull: drawing, pairing, dragging'
+        self.c_pending = None           # first dot clicked while pairing
+        self.c_cursor = None
+        self.c_reach = 0.25             # reach beyond the curves (fraction of line length)
+        self.c_hold = EDGE_HOLD         # band outside the curves that moves rigidly with them
+        self.c_hip = [(0.25, 0.85), (0.75, 0.85)]
+        self.c_hip_set = False          # True once the hip dots were placed / moved
+        self.c_top = [(0.30, 0.20), (0.70, 0.20)]  # "T" top line (no pull above)
+        self.c_top_set = False          # True once the user moved a T dot
+        self.c_moved = None             # narrowest line after the pull (px), or None
+        # "Override curve": flatten spans straighten the PROJECTED curve between
+        # dot pairs ("O7 O8": O = orange curve B, B = blue curve A; handled by
+        # CurveRig._chords), and pull magnifiers ("B6 2") multiply the pull
+        # near a dot (handled by the editor's attenuation).
+        self.c_overrides_text = ""
+        self.c_overrides = {"A": [], "B": []}
+        self._overrides_bad = []
+        self.c_mag = {"A": {}, "B": {}}
 
     def set_image(self, bgr):
         self.img = bgr
@@ -291,6 +956,8 @@ class WarpCanvas(QLabel):
             return False
 
     def _pick(self, ev_pos: QPoint):
+        if self.curve_mode:
+            return self._pick_curve(ev_pos)
         (tuL, tvL), (tuR, tvR) = self.waist_top_points()
         (huL, hvL), (huR, hvR) = self.hip_bottom_points()
 
@@ -366,7 +1033,11 @@ class WarpCanvas(QLabel):
                             and abs(self.center_v - c[1]) < 1e-4)
 
     def mousePressEvent(self, ev):
-        if ev.button() != Qt.LeftButton or self.img is None:
+        if self.img is None:
+            return
+        if self.curve_mode and self.curve_press(ev):
+            return
+        if ev.button() != Qt.LeftButton:
             return
 
         # Manual Center-X picking (3-click sequence).
@@ -426,6 +1097,7 @@ class WarpCanvas(QLabel):
             return
 
         if self.drag_target is None:
+            self.curve_track_cursor(ev)
             return
         p = self.widget_to_img_norm(ev.pos())
         if p is None:
@@ -433,8 +1105,18 @@ class WarpCanvas(QLabel):
         u, v = p
 
         if self.drag_target == 'center':
-            self.center_u = u
-            self.center_v = v
+            if self.curve_mode:
+                q = self.project_onto_narrowest(u, v)
+                if q is not None:
+                    self.center_u, self.center_v = q
+                    self._center_user_set = True
+            else:
+                self.center_u = u
+                self.center_v = v
+        elif (self.drag_target[:2] in ('cA', 'cB')
+              or self.drag_target.startswith('hip')
+              or self.drag_target.startswith('top')):
+            self.curve_drag(self.drag_target, u, v)
         elif self.drag_target.startswith('protect'):
             idx = int(self.drag_target[len('protect'):])
             self.protect_pts[idx] = (u, v)
@@ -497,7 +1179,15 @@ class WarpCanvas(QLabel):
         self.update()
 
     def mouseReleaseEvent(self, ev):
+        was_drag = self.drag_target is not None
         self.drag_target = None
+        # Recompute geometric narrowest only after a drag ends (avoids stutter).
+        if was_drag and self.curve_mode:
+            self._update_geometric_waist()
+            try:
+                self.editor.refresh_ratio()
+            except AttributeError:
+                pass
         self.update()
 
     def _project_onto_manual_line(self, u, v):
@@ -519,6 +1209,9 @@ class WarpCanvas(QLabel):
     def ratio_values(self):
         if self.img is None:
             return (0.0, 0.0, 0.0)
+        if self.curve_mode:
+            waist_px, hip_px, ratio, _top, _wtr = self.curve_ratio_values()
+            return (waist_px, hip_px, ratio)
         w, h = self.img_w, self.img_h
 
         (tuL, tvL), (tuR, tvR) = self.waist_top_points()
@@ -574,7 +1267,7 @@ class WarpCanvas(QLabel):
 
         cw = self.img_norm_to_widget(self.center_u, self.center_v)
 
-        if self.guides_visible:
+        if self.guides_visible and not self.curve_mode:
             p.setPen(QPen(QColor(80, 200, 255), 2, Qt.DashLine))
             for i in range(4):
                 a = self.img_norm_to_widget(*pts[i])
@@ -693,7 +1386,7 @@ class WarpCanvas(QLabel):
                     p.drawText(pw.x() - 3, pw.y() + 4, str(i + 1))
             p.restore()
 
-        if self.guides_visible:
+        if self.guides_visible and not self.curve_mode:
             # Stacking order, bottom to top: white box corners, red Manual end
             # dots (draggable, shown once the Centre-X is placed), then the
             # black measurement dots, so a black dot is never hidden under a
@@ -720,7 +1413,7 @@ class WarpCanvas(QLabel):
                 p.drawEllipse(self.img_norm_to_widget(u, v),
                               self.MEAS_R, self.MEAS_R)
 
-        if self.center_visible:
+        if self.center_visible and not self.curve_mode:
             p.setPen(QPen(self.CENTER_COLOR, 3))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(cw, self.CENTER_R, self.CENTER_R)
@@ -728,21 +1421,34 @@ class WarpCanvas(QLabel):
             p.drawLine(cw.x() - r, cw.y() - r, cw.x() + r, cw.y() + r)
             p.drawLine(cw.x() - r, cw.y() + r, cw.x() + r, cw.y() - r)
 
-        _, _, ratio = self.ratio_values()
-        txt = f"waist/hip = {ratio:.3f}"
+        if self.curve_mode:
+            self._paint_curve(p)
+        self._paint_target(p)
+
+        if self.curve_mode:
+            waist_px, hip_px, ratio, top_px, wtr = self.curve_ratio_values()
+        else:
+            waist_px, hip_px, ratio = self.ratio_values()
+            top_px, wtr = 0.0, 0.0
         p.setFont(QFont("Monospace", 12, QFont.Bold))
         metrics = p.fontMetrics()
-        tw = metrics.horizontalAdvance(txt)
         th = metrics.height()
-        bx = self.disp_x + self.disp_w - tw - 20
+        lines = [f"waist/hip = {ratio:.3f}"]
+        if self.curve_mode:
+            lines.append(f"waist/top = {wtr:.3f}")
+        bx = self.disp_x + self.disp_w - 20
         by = self.disp_y + 12
-        p.fillRect(bx - 6, by, tw + 12, th + 4, QColor(0, 0, 0, 160))
-        p.setPen(QColor(255, 255, 255))
-        p.drawText(bx, by + th - 2, txt)
+        for i, txt in enumerate(lines):
+            tw = metrics.horizontalAdvance(txt)
+            x = self.disp_x + self.disp_w - tw - 20
+            y = by + i * (th + 6)
+            p.fillRect(x - 6, y, tw + 12, th + 4, QColor(0, 0, 0, 160))
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(x, y + th - 2, txt)
 
         # Manual Center-X: a second, red estimate from the red line. It stays
         # while the Manual method is selected, and follows the dots live.
-        if self.manual_method_active():
+        if self.manual_method_active() and not self.curve_mode:
             _, hip_px, _ = self.ratio_values()
             q2 = self.manual_p2
             if self.manual_mode == 2 and self.manual_cursor is not None:
@@ -761,6 +1467,1075 @@ class WarpCanvas(QLabel):
             p.drawText(bx2, by2 + th - 2, txt2)
 
         p.end()
+
+    def _paint_target(self, p):
+        """Dotted white lines: where the body outline ends up after the pull,
+        between the T and H dots (curve pull) or between the box's top and
+        bottom edge (box squeeze). Follows the 'show guides' switch."""
+        if not self.guides_visible or self.img is None:
+            return
+        fn = getattr(self.editor, "target_curves_for_paint", None)
+        if fn is None:
+            return
+        tc = fn(self.drag_target is not None)
+        if not tc:
+            return
+        w, h = max(self.img_w, 1), max(self.img_h, 1)
+        p.setPen(QPen(QColor(255, 255, 255, 240), 2, Qt.DotLine))
+        p.setBrush(Qt.NoBrush)
+        for side in tc["sides"]:
+            wpts = [self.img_norm_to_widget(x / w, y / h) for x, y in side["dst"]]
+            for i in range(len(wpts) - 1):
+                p.drawLine(wpts[i], wpts[i + 1])
+
+    # ---------- curve pull: drawing, pairing, dragging ----------
+    # States (c_state): 0 idle (dots can be dragged), 1 drawing curve A,
+    # 2 drawing curve B, 3 pairing dots, 4 picking the narrowest line.
+    CURVE_DOT_R = 7
+    CURVE_A_COLOR = QColor(80, 200, 255)
+    CURVE_B_COLOR = QColor(255, 170, 60)
+
+    def _cstatus(self, text):
+        try:
+            self.editor.set_curve_status(text)
+        except AttributeError:
+            pass
+
+    def sorted_pairs(self):
+        """Pull lines (ia, ib), ordered along curve A."""
+        return sorted(self.c_pairs)
+
+    def curve_pts_px(self, which):
+        pts = self.cA if which == 'A' else self.cB
+        return np.array(pts, dtype=np.float64).reshape(-1, 2) * [max(self.img_w, 1), max(self.img_h, 1)]
+
+    def waist_pair(self):
+        """The pull-line pair used as waist for the CurveRig envelope.
+        Manual pick wins; otherwise the pair whose midpoint is closest to the
+        geometric narrowest (or simply the shortest pair)."""
+        pairs = self.sorted_pairs()
+        if not pairs:
+            return None
+        if self.c_waist in pairs:
+            return self.c_waist
+        A = self.curve_pts_px('A')
+        B = self.curve_pts_px('B')
+        if self.c_waist_geom is not None:
+            mid_g = 0.5 * (self.c_waist_geom[0] + self.c_waist_geom[1])
+            mids = 0.5 * (A[[p[0] for p in pairs]] + B[[p[1] for p in pairs]])
+            d2 = np.sum((mids - mid_g) ** 2, axis=1)
+            return pairs[int(np.argmin(d2))]
+        lens = [float(np.linalg.norm(A[ia] - B[ib])) for ia, ib in pairs]
+        return pairs[int(np.argmin(lens))]
+
+    def waist_points_px(self):
+        """Endpoints of the narrowest waist line in image pixels.
+        Prefers the geometric (Hermite-curve) narrowest when available and
+        no manual pair has been picked; otherwise the chosen / shortest pair."""
+        if self.c_waist_geom is not None and self.c_waist is None:
+            return np.asarray(self.c_waist_geom, dtype=np.float64)
+        wp = self.waist_pair()
+        if wp is None:
+            return None
+        return np.array([self.curve_pts_px('A')[wp[0]], self.curve_pts_px('B')[wp[1]]])
+
+    @staticmethod
+    def _point_segment_dist(p, a, b):
+        """Closest point on segment a--b to p. Returns (distance, point)."""
+        ab = b - a
+        L2 = float(ab @ ab)
+        if L2 < 1e-12:
+            return float(np.linalg.norm(p - a)), a.copy()
+        t = float(np.clip(((p - a) @ ab) / L2, 0.0, 1.0))
+        q = a + t * ab
+        return float(np.linalg.norm(p - q)), q
+
+    def _sample_curve_px(self, which, n_per=24):
+        """Dense samples along the Hermite curve through the dots, in pixels."""
+        pts = self.curve_pts_px(which)
+        if len(pts) < 2:
+            return pts
+        a = np.linspace(0.0, len(pts) - 1.0, (len(pts) - 1) * n_per + 1)
+        return hermite_curve(pts, a)
+
+    # ---------- "Override curve": projected flatten spans + pull magnifiers ----------
+    def override_spans(self, which):
+        """Override spans (i, j) with i < j (0-based dot indices on curve
+        'A' or 'B'): the PROJECTED curve is straightened between these dots
+        (the flatten itself happens inside CurveRig via the chord projection)."""
+        return list(getattr(self, "c_overrides", {}).get(which, []))
+
+    def magnifier_entries(self):
+        """Active pull magnifiers as [(which, i, factor)], sorted."""
+        out = []
+        for which in ("A", "B"):
+            for i, m in sorted((self.c_mag.get(which) or {}).items()):
+                out.append((which, int(i), float(m)))
+        return out
+
+    def set_curve_overrides_text(self, text):
+        """Store the raw text; the actual parsing happens in
+        _apply_overrides_text() (called from curve_changed, so the entries are
+        always validated against the current dot counts)."""
+        self.c_overrides_text = text or ""
+
+    def _apply_overrides_text(self):
+        """Parse the override text into flatten spans and pull magnifiers.
+        Comma-separated entries, the two forms mixed freely:
+          'O7 O8'  two dot refs -> flatten span between them: the PROJECTED
+                   curve between the dots is straightened to the chord
+                   (amount = Pancake strength, 0..1)
+          'B6 2'   dot + factor -> pull magnifier: the pull near that dot is
+                   multiplied by the factor (2 = twice as far towards the
+                   centre; <1 softens; 0 freezes it; cap 10)
+        Letters: O/orange -> curve B, B/blue (also C/cyan, A) -> curve A.
+        Dot numbers are the 1-based numbers drawn on the dots. Entries whose
+        dots do not currently exist are dropped until they exist again."""
+        self.c_overrides = {"A": [], "B": []}
+        self.c_mag = {"A": {}, "B": {}}
+        self._overrides_bad = []
+        text = getattr(self, "c_overrides_text", "") or ""
+
+        def parse_ref(tok):
+            m = re.match(r"^([A-Za-z]+)\D*(\d+)$", tok)
+            if not m:
+                return None
+            letter = m.group(1).strip().lower()
+            if letter.startswith("o"):                   # orange -> curve B
+                which = "B"
+            elif letter.startswith(("b", "c", "a")):     # blue/cyan -> curve A
+                which = "A"
+            else:
+                return None
+            i = int(m.group(2)) - 1
+            n = len(self.cA if which == "A" else self.cB)
+            if not (0 <= i < n):
+                return None
+            return (which, i)
+
+        def parse_factor(tok):
+            t = tok.lower().strip("x*")                  # allow 2x / x2 / *2
+            try:
+                v = float(t)
+            except ValueError:
+                return None
+            return float(min(max(v, 0.0), 10.0))
+
+        for chunk in re.split(r"[,;]+", text):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            toks = [t for t in re.split(r"[\s\-=_:x*X×]+", chunk) if t]
+            if len(toks) != 2:
+                self._overrides_bad.append(chunk)
+                continue
+            r1, r2 = parse_ref(toks[0]), parse_ref(toks[1])
+            if r1 is not None and r2 is not None:
+                (w1, i1), (w2, i2) = r1, r2
+                if w1 != w2 or i1 == i2:
+                    self._overrides_bad.append(chunk)
+                    continue
+                i, j = (i1, i2) if i1 < i2 else (i2, i1)
+                self.c_overrides[w1].append((i, j))
+                continue
+            mag = None
+            if r1 is not None and r2 is None:
+                mag = (r1[0], r1[1], parse_factor(toks[1]))
+            elif r1 is None and r2 is not None:
+                mag = (r2[0], r2[1], parse_factor(toks[0]))
+            if mag is not None and mag[2] is not None:
+                self.c_mag[mag[0]][mag[1]] = mag[2]
+                continue
+            self._overrides_bad.append(chunk)
+
+    def _update_geometric_waist(self):
+        """True shortest distance between the two smooth Hermite curves
+        (not the straight chords between control dots). Samples each curve
+        densely, then finds the minimum point-to-segment distance both ways.
+        Called after mouse release / discrete edits, not while dragging."""
+        if len(self.cA) < 2 or len(self.cB) < 2:
+            self.c_waist_geom = None
+            return
+        A = self._sample_curve_px('A', n_per=24)
+        B = self._sample_curve_px('B', n_per=24)
+        if len(A) < 2 or len(B) < 2:
+            self.c_waist_geom = None
+            return
+        best_d = None
+        best = None
+        # Every sample on A -> closest point on every B segment
+        for i in range(len(A)):
+            for j in range(len(B) - 1):
+                d, q = self._point_segment_dist(A[i], B[j], B[j + 1])
+                if best_d is None or d < best_d:
+                    best_d = d
+                    best = (A[i].copy(), q)
+        # Every sample on B -> closest point on every A segment
+        for j in range(len(B)):
+            for i in range(len(A) - 1):
+                d, q = self._point_segment_dist(B[j], A[i], A[i + 1])
+                if best_d is None or d < best_d:
+                    best_d = d
+                    best = (q, B[j].copy())
+        if best is None or best_d is None:
+            self.c_waist_geom = None
+            return
+        self.c_waist_geom = np.array([best[0], best[1]], dtype=np.float64)
+        # Keep circle-X on the (possibly moved) narrowest line; prefer the
+        # diagonal-intersection default when it has not been hand-placed yet.
+        if not getattr(self, "_center_user_set", False):
+            self.snap_center_to_narrowest(prefer_intersection=True)
+        else:
+            self.snap_center_to_narrowest(prefer_intersection=False)
+
+
+    def curve_diagonal_endpoints(self):
+        """Underarm↔opposite-hip corners of the delimiter dots: each T dot to
+        the H dot on the OTHER curve (instead of the curves' first/last
+        dots). Which curve a T/H dot sits on is decided by proximity to the
+        drawn curves (the dots snap onto any numbered dot), so a T dot
+        snapped onto e.g. an orange dot still pairs with the opposite side's
+        H dot. Returns ((T dot, opposing H dot), (T dot, opposing H dot))
+        or None. At the default placement (T = first dots, H = last dots)
+        these are exactly the old A0↔B-last / B0↔A-last diagonals."""
+        if len(self.cA) < 2 or len(self.cB) < 2:
+            return None
+        wh = np.array([max(self.img_w, 1), max(self.img_h, 1)], dtype=np.float64)
+        A = self.curve_pts_px('A')
+        B = self.curve_pts_px('B')
+
+        def side_of(uv):
+            p = np.asarray(uv, dtype=np.float64) * wh
+            return ('A' if float(np.min(np.hypot(*(A - p).T)))
+                         <= float(np.min(np.hypot(*(B - p).T))) else 'B')
+
+        t_sides = [side_of(q) for q in self.c_top]
+        h_sides = [side_of(q) for q in self.c_hip]
+        used, out = set(), []
+        for i, t in enumerate(self.c_top):
+            pick = None
+            for j in range(len(self.c_hip)):
+                if j in used:
+                    continue
+                if h_sides[j] != t_sides[i]:       # H dot on the opposite curve
+                    pick = j
+                    break
+            if pick is None:                       # sides do not alternate: index order
+                pick = next(j for j in range(len(self.c_hip)) if j not in used)
+            used.add(pick)
+            out.append((t, self.c_hip[pick]))
+        return tuple(out)
+
+    def curve_diagonal_intersection(self):
+        """Crossing of the two underarm↔hip diagonals, image-normalized, or None."""
+        ends = self.curve_diagonal_endpoints()
+        if ends is None:
+            return None
+        (a0, b1), (b0, a1) = ends
+        p1 = np.array(a0, dtype=np.float64)
+        p2 = np.array(b1, dtype=np.float64)
+        p3 = np.array(b0, dtype=np.float64)
+        p4 = np.array(a1, dtype=np.float64)
+        d1 = p2 - p1
+        d2 = p4 - p3
+        den = d1[0] * d2[1] - d1[1] * d2[0]
+        if abs(den) < 1e-12:
+            return tuple(0.5 * (p1 + p2))
+        # p1 + s*d1 = p3 + u*d2
+        s = ((p3[0] - p1[0]) * d2[1] - (p3[1] - p1[1]) * d2[0]) / den
+        q = p1 + s * d1
+        return (float(q[0]), float(q[1]))
+
+    def project_onto_narrowest(self, u, v):
+        """Project (u,v) image-normalized onto the current narrowest segment.
+        Returns (u,v) on the segment, or None if no waist line."""
+        wp = self.waist_points_px()
+        if wp is None:
+            return None
+        w, h = max(self.img_w, 1), max(self.img_h, 1)
+        p1 = wp[0] / np.array([w, h], dtype=np.float64)
+        p2 = wp[1] / np.array([w, h], dtype=np.float64)
+        d = p2 - p1
+        L2 = float(d @ d)
+        if L2 < 1e-16:
+            return (float(p1[0]), float(p1[1]))
+        t = float(np.clip(((np.array([u, v]) - p1) @ d) / L2, 0.0, 1.0))
+        q = p1 + t * d
+        return (float(q[0]), float(q[1]))
+
+    def narrowest_bias(self):
+        """Where the circle-X sits on the narrowest line: 0 = curve A end,
+        1 = curve B end. Defaults to 0.5 if unknown."""
+        wp = self.waist_points_px()
+        if wp is None:
+            return 0.5
+        w, h = max(self.img_w, 1), max(self.img_h, 1)
+        p1 = wp[0] / np.array([w, h], dtype=np.float64)  # A side
+        p2 = wp[1] / np.array([w, h], dtype=np.float64)  # B side
+        d = p2 - p1
+        L2 = float(d @ d)
+        if L2 < 1e-16:
+            return 0.5
+        c = np.array([self.center_u, self.center_v], dtype=np.float64)
+        return float(np.clip(((c - p1) @ d) / L2, 0.0, 1.0))
+
+    def snap_center_to_narrowest(self, prefer_intersection=True):
+        """Place circle-X on the narrowest line. If prefer_intersection, use
+        the point closest to the underarm↔hip diagonal crossing; otherwise
+        keep the current centre projected onto the line."""
+        wp = self.waist_points_px()
+        if wp is None:
+            return
+        if prefer_intersection:
+            cross = self.curve_diagonal_intersection()
+            if cross is not None:
+                q = self.project_onto_narrowest(*cross)
+                if q is not None:
+                    self.center_u, self.center_v = q
+                    return
+        q = self.project_onto_narrowest(self.center_u, self.center_v)
+        if q is not None:
+            self.center_u, self.center_v = q
+
+    def curve_key(self, w, h, waist_k):
+        return (tuple(self.cA), tuple(self.cB), tuple(self.c_pairs), waist_k,
+                round(float(self.c_reach), 4), round(float(self.c_hold), 4),
+                round(float(self.narrowest_bias()), 4),
+                tuple(self.c_top), tuple(self.c_hip), w, h,
+                tuple(self.override_spans('A')), tuple(self.override_spans('B')))
+
+    def curve_ratio_values(self):
+        w, h = max(self.img_w, 1), max(self.img_h, 1)
+        wp = self.waist_points_px()
+        if self.c_moved is not None:
+            waist_px = float(np.linalg.norm(self.c_moved[1] - self.c_moved[0]))
+        elif wp is not None:
+            waist_px = float(np.linalg.norm(wp[1] - wp[0]))
+        else:
+            waist_px = 0.0
+        hp = np.array(self.c_hip, dtype=np.float64) * [w, h]
+        hip_px = float(np.linalg.norm(hp[1] - hp[0]))
+        ratio = waist_px / hip_px if hip_px > 1e-6 else 0.0
+        tp = np.array(self.c_top, dtype=np.float64) * [w, h]
+        top_px = float(np.linalg.norm(tp[1] - tp[0]))
+        wtr = waist_px / top_px if top_px > 1e-6 else 0.0
+        return (waist_px, hip_px, ratio, top_px, wtr)
+
+    def default_top(self):
+        """Put the black T dots on the first (top) dots of each curve until moved."""
+        if self.c_top_set:
+            return
+        if len(self.cA) < 1 or len(self.cB) < 1:
+            return
+        self.c_top = [tuple(self.cA[0]), tuple(self.cB[0])]
+
+    def default_hip(self):
+        """Put the black hip dots on the LAST dots of each curve (until you
+        move them): the hip line is the bottom end of the curves."""
+        if self.c_hip_set:
+            return
+        if len(self.cA) < 1 or len(self.cB) < 1:
+            return
+        self.c_hip = [tuple(self.cA[-1]), tuple(self.cB[-1])]
+
+    def curve_changed(self):
+        self._apply_overrides_text()
+        self.c_moved = None
+        # Discrete edit (not a live drag): refresh geometric narrowest.
+        self._update_geometric_waist()
+        try:
+            self.editor.refresh_ratio()
+        except AttributeError:
+            pass
+        self.update()
+
+    # --- state changes ---
+    def curve_begin_draw(self):
+        self.cA, self.cB, self.c_pairs = [], [], []
+        self.c_waist = None
+        self.c_waist_geom = None
+        self.c_hip_set = False
+        self.c_top_set = False
+        self._center_user_set = False
+        self.c_pending = None
+        self._draw_pending = True   # fresh draw session: overrides blank on completion
+        self.c_state = 1
+        self.setCursor(Qt.CrossCursor)
+        self._cstatus("Curve A: click points along one side of the waist (top to bottom). "
+                      "Right-click = undo, Enter or double-click = finish.")
+        self.curve_changed()
+
+    def curve_begin_pair(self):
+        if len(self.cA) < 2 or len(self.cB) < 2:
+            self._cstatus("Draw both curves first.")
+            return
+        self.c_state = 3
+        self.c_pending = None
+        self.setCursor(Qt.CrossCursor)
+        self._cstatus("Pairing: click a dot on one curve, then the dot facing it on "
+                      "the other curve. Right-click a dot to remove its line. Enter = done.")
+        self.update()
+
+    def curve_begin_waist(self):
+        if len(self.sorted_pairs()) < 2:
+            self._cstatus("Make at least two pull lines first.")
+            return
+        self.c_state = 4
+        self.setCursor(Qt.CrossCursor)
+        self._cstatus("Click the pull line that is the narrowest point of the waist. "
+                      "('Find narrowest line' re-runs the automatic search.)")
+        self.update()
+
+    def curve_auto_pair(self):
+        """Pair dots by relative distance down each curve, with an extra bias
+        near the waist so pull lines stay more parallel to the geometric
+        narrowest (red dashed line). Many-to-one is allowed."""
+        nA, nB = len(self.cA), len(self.cB)
+        if nA < 2 or nB < 2:
+            return False
+        A = self.curve_pts_px('A')
+        B = self.curve_pts_px('B')
+        # Orient B so its ends are closer to A's ends.
+        same = float(np.linalg.norm(A[0] - B[0]) + np.linalg.norm(A[-1] - B[-1]))
+        rev  = float(np.linalg.norm(A[0] - B[-1]) + np.linalg.norm(A[-1] - B[0]))
+        if rev < same:
+            self.cB = self.cB[::-1]
+            B = B[::-1]
+
+        def params(P):
+            seg = np.maximum(np.hypot(*np.diff(P, axis=0).T), 1e-6)
+            tau = np.concatenate([[0.0], np.cumsum(seg)])
+            return tau / max(float(tau[-1]), 1e-9)
+
+        sa = params(A)
+        sb = params(B)
+
+        # Approximate geometric narrowest from dense Hermite samples so we can
+        # bias pair directions toward it (especially near the waist).
+        waist_dir = None
+        s_waist = 0.5
+        try:
+            As = self._sample_curve_px('A', n_per=16)
+            Bs = self._sample_curve_px('B', n_per=16)
+            # Re-orient sample B to match oriented B above (same flip).
+            if rev < same:
+                # _sample_curve_px reads self.cB which was already flipped
+                pass
+            best_d, best_ab = None, None
+            for i in range(len(As)):
+                for j in range(len(Bs) - 1):
+                    d, q = self._point_segment_dist(As[i], Bs[j], Bs[j + 1])
+                    if best_d is None or d < best_d:
+                        best_d, best_ab = d, (As[i], q)
+            for j in range(len(Bs)):
+                for i in range(len(As) - 1):
+                    d, q = self._point_segment_dist(Bs[j], As[i], As[i + 1])
+                    if best_d is None or d < best_d:
+                        best_d, best_ab = d, (q, Bs[j])
+            if best_ab is not None:
+                va, vb = best_ab
+                dvec = vb - va
+                ln = float(np.linalg.norm(dvec))
+                if ln > 1e-6:
+                    waist_dir = dvec / ln
+                # Arc-parameter of waist ≈ average of nearest A/B control params
+                ia = int(np.argmin(np.sum((A - va) ** 2, axis=1)))
+                ib = int(np.argmin(np.sum((B - vb) ** 2, axis=1)))
+                s_waist = 0.5 * (float(sa[ia]) + float(sb[ib]))
+        except Exception:
+            waist_dir = None
+
+        def pair_cost(i, j):
+            # Arc-parameter mismatch (primary).
+            cost = abs(float(sa[i]) - float(sb[j]))
+            if waist_dir is None:
+                return cost
+            dvec = B[j] - A[i]
+            ln = float(np.linalg.norm(dvec))
+            if ln < 1e-9:
+                return cost + 1.0
+            dir_ij = dvec / ln
+            # 0 = parallel to narrowest, 1 = perpendicular.
+            ang = 1.0 - abs(float(np.dot(dir_ij, waist_dir)))
+            # Stronger parallel preference near the waist.
+            s_mid = 0.5 * (float(sa[i]) + float(sb[j]))
+            near = float(np.exp(-((s_mid - s_waist) / 0.22) ** 2))
+            return cost + 1.6 * near * ang
+
+        pairs = []
+        # Every A dot -> best B partner.
+        for i in range(nA):
+            j = min(range(nB), key=lambda jj: pair_cost(i, jj))
+            pairs.append((i, j))
+        # Every B dot -> best A partner (many-to-one allowed either way).
+        for j in range(nB):
+            i = min(range(nA), key=lambda ii: pair_cost(ii, j))
+            pairs.append((i, j))
+        self.c_pairs = sorted(set(pairs))
+        # A previously picked narrowest line is kept (it still wins while it
+        # exists); 'Find narrowest line' re-runs the automatic search.
+        self.default_hip()
+        self.default_top()
+        self._cstatus(
+            "%d pull lines made (arc-distance pairing, parallel bias near waist). "
+            "The geometric narrowest is found automatically; override it with "
+            "'Pick narrowest line', re-find it with 'Find narrowest line'. "
+            "All dots can be dragged."
+            % len(self.c_pairs))
+        self.curve_changed()
+        return True
+
+    def curve_finish(self):
+        st = self.c_state
+        if st == 1:
+            if len(self.cA) < 2:
+                self._cstatus("Curve A needs at least 2 dots.")
+                return
+            self.c_state = 2
+            self._cstatus("Curve B: now click points along the OTHER side of the waist. "
+                          "Right-click = undo, Enter or double-click = finish.")
+        elif st == 2:
+            if len(self.cB) < 2:
+                self._cstatus("Curve B needs at least 2 dots.")
+                return
+            # Auto-pair works for unequal counts (extras stay unpaired).
+            if self.curve_auto_pair():
+                self.c_state = 0
+                self.unsetCursor()
+            else:
+                self.c_state = 3
+                self.c_pending = None
+                self._cstatus("Curves have %d and %d dots, so pair them yourself: click a "
+                              "dot on one curve, then the dot facing it on the other. "
+                              "Enter = done." % (len(self.cA), len(self.cB)))
+        elif st in (3, 4):
+            self.c_state = 0
+            self.c_pending = None
+            self.unsetCursor()
+            self.default_hip()
+            self.default_top()
+            self._cstatus("%d pull lines. Drag any dot to adjust." % len(self.c_pairs))
+        # A completed "1. Draw curves" session invalidates the old override
+        # entries (they name the previous curves' dot numbers), so blank them.
+        if getattr(self, "_draw_pending", False) and self.c_state == 0:
+            self._draw_pending = False
+            self._clear_overrides()
+        self.curve_changed()
+
+    def curve_cancel(self):
+        """Esc: finish if enough dots are there, otherwise just stop."""
+        if self.c_state in (1, 2):
+            pts = self.cA if self.c_state == 1 else self.cB
+            if len(pts) >= 2:
+                self.curve_finish()
+                return
+            self.c_state = 0
+            self.unsetCursor()
+            self._draw_pending = False        # aborted, not a completed draw
+            self._cstatus("Cancelled.")
+        elif self.c_state in (3, 4):
+            self.curve_finish()
+            return
+        self.update()
+
+    def curve_clear(self):
+        self.cA, self.cB, self.c_pairs = [], [], []
+        self.c_waist = None
+        self.c_waist_geom = None
+        self.c_hip_set = False
+        self.c_top_set = False
+        self._center_user_set = False
+        self.c_pending = None
+        self._draw_pending = False
+        self.c_state = 0
+        self.unsetCursor()
+        self._cstatus("Cleared. Press 'Draw curves' to start.")
+        self.curve_changed()
+
+    def _clear_overrides(self):
+        """Blank the 'Override curve' field: a freshly drawn pair of curves
+        invalidates the previous entries (they name the old curves' dot
+        numbers). Goes through the editor's edit box so the field visibly
+        empties and the usual textChanged handling runs."""
+        try:
+            self.editor.override_edit.setText("")
+        except AttributeError:
+            self.set_curve_overrides_text("")
+            self.curve_changed()
+
+    # --- mouse ---
+    def _w(self, uv):
+        return self.img_norm_to_widget(uv[0], uv[1])
+
+    def _nearest_curve_dot(self, pos, reach=None):
+        reach = self.HIT_R if reach is None else reach
+        best, best_d = None, reach ** 2
+        for which, pts in (('A', self.cA), ('B', self.cB)):
+            for i, uv in enumerate(pts):
+                wp = self._w(uv)
+                d = (wp.x() - pos.x()) ** 2 + (wp.y() - pos.y()) ** 2
+                if d <= best_d:
+                    best_d, best = d, (which, i)
+        return best
+
+    def _nearest_pull_line(self, pos, reach=18.0):
+        best, best_d = None, reach
+        for ia, ib in self.sorted_pairs():
+            a = self._w(self.cA[ia])
+            b = self._w(self.cB[ib])
+            ax, ay, bx, by = a.x(), a.y(), b.x(), b.y()
+            dx, dy = bx - ax, by - ay
+            L2 = dx * dx + dy * dy
+            t = 0.0 if L2 < 1e-9 else min(max(((pos.x() - ax) * dx + (pos.y() - ay) * dy) / L2, 0.0), 1.0)
+            d = float(np.hypot(pos.x() - (ax + t * dx), pos.y() - (ay + t * dy)))
+            if d <= best_d:
+                best_d, best = d, (ia, ib)
+        return best
+
+    def curve_press(self, ev):
+        """Mouse press in curve mode. Returns True if it was used up here
+        (drawing / pairing / picking, or a right click); False in the idle
+        state so the normal drag handling picks up the dots."""
+        st = self.c_state
+        if ev.button() == Qt.RightButton:
+            if st == 1 and self.cA:
+                self.cA.pop()
+            elif st == 2 and self.cB:
+                self.cB.pop()
+            elif st == 3:
+                hit = self._nearest_curve_dot(ev.pos())
+                if hit is not None:
+                    which, i = hit
+                    self.c_pairs = [q for q in self.c_pairs
+                                    if (q[0] if which == 'A' else q[1]) != i]
+                    self.c_pending = None
+                    self.default_hip()
+                    self.default_top()
+            self.curve_changed()
+            return True
+        if ev.button() != Qt.LeftButton:
+            return True
+        if st == 0:
+            return False
+        p = self.widget_to_img_norm(ev.pos())
+        if p is None:
+            return True
+        if st == 1:
+            self.cA.append(p)
+        elif st == 2:
+            self.cB.append(p)
+        elif st == 3:
+            hit = self._nearest_curve_dot(ev.pos())
+            if hit is not None:
+                if self.c_pending is None or self.c_pending[0] == hit[0]:
+                    self.c_pending = hit
+                else:
+                    a_i = self.c_pending[1] if self.c_pending[0] == 'A' else hit[1]
+                    b_i = hit[1] if hit[0] == 'B' else self.c_pending[1]
+                    self.c_pairs = [q for q in self.c_pairs if q[0] != a_i and q[1] != b_i]
+                    self.c_pairs.append((a_i, b_i))
+                    self.c_pending = None
+                    # A manually picked narrowest line stays as-is.
+                    self.default_hip()
+                    self.default_top()
+        elif st == 4:
+            hit = self._nearest_pull_line(ev.pos())
+            if hit is not None:
+                self.c_waist = hit
+                self.c_state = 0
+                self.unsetCursor()
+                self._cstatus("Narrowest line set. Drag any dot to adjust.")
+        self.curve_changed()
+        return True
+
+    def curve_track_cursor(self, ev):
+        if self.curve_mode and self.c_state in (1, 2):
+            self.c_cursor = self.widget_to_img_norm(ev.pos())
+            self.update()
+
+    def mouseDoubleClickEvent(self, ev):
+        # While drawing: finish the current curve (the first click already added the dot).
+        if (self.curve_mode and self.c_state in (1, 2) and self.img is not None
+                and ev.button() == Qt.LeftButton):
+            self.curve_finish()
+            return
+        # Idle curve mode: double-click near a curve segment (side A or B) or a
+        # pull line inserts a new control point; double-right-click removes.
+        if (self.curve_mode and self.c_state == 0 and self.img is not None):
+            if ev.button() == Qt.LeftButton:
+                if self._curve_insert_at_click(ev.pos()):
+                    return
+            elif ev.button() == Qt.RightButton:
+                if self._curve_remove_at(ev.pos()):
+                    return
+        super().mouseDoubleClickEvent(ev)
+
+    def _nearest_curve_segment(self, pos, reach=None):
+        """Find the nearest straight segment between consecutive dots on
+        curve A or curve B. Returns (which, i0, t, dist) where i0 is the
+        lower index of the segment and t in [0,1] is the projection, or None.
+        Distance is in widget pixels."""
+        if reach is None:
+            reach = float(CURVE_HIT_TOLERANCE)
+        best = None
+        best_d = reach
+        px, py = pos.x(), pos.y()
+        for which, pts in (('A', self.cA), ('B', self.cB)):
+            if len(pts) < 2:
+                continue
+            for i in range(len(pts) - 1):
+                a = self._w(pts[i])
+                b = self._w(pts[i + 1])
+                ax, ay, bx, by = a.x(), a.y(), b.x(), b.y()
+                dx, dy = bx - ax, by - ay
+                L2 = dx * dx + dy * dy
+                if L2 < 1e-9:
+                    t = 0.0
+                    d = float(np.hypot(px - ax, py - ay))
+                else:
+                    t = min(max(((px - ax) * dx + (py - ay) * dy) / L2, 0.0), 1.0)
+                    d = float(np.hypot(px - (ax + t * dx), py - (ay + t * dy)))
+                if d <= best_d:
+                    best_d = d
+                    best = (which, i, t, d)
+        return best
+
+    def _curve_insert_at_click(self, pos):
+        """Double-click near a curve segment (preferred) or a pull line:
+        insert a new control point at the projected location."""
+        # 1) Prefer a segment on curve A or B (the waist-defining polylines).
+        seg = self._nearest_curve_segment(pos, reach=float(CURVE_HIT_TOLERANCE))
+        if seg is not None:
+            which, i0, t, _d = seg
+            t = min(max(t, 0.05), 0.95)  # avoid landing exactly on an existing dot
+            pts = self.cA if which == 'A' else self.cB
+            p0, p1 = pts[i0], pts[i0 + 1]
+            new_pt = ((1.0 - t) * p0[0] + t * p1[0],
+                      (1.0 - t) * p0[1] + t * p1[1])
+            insert_at = i0 + 1
+            pts.insert(insert_at, new_pt)
+            # Renumber pairs that reference this curve.
+            if which == 'A':
+                self.c_pairs = [(ia + (1 if ia >= insert_at else 0), ib)
+                                for ia, ib in self.c_pairs]
+                if self.c_waist is not None and self.c_waist[0] >= insert_at:
+                    self.c_waist = (self.c_waist[0] + 1, self.c_waist[1])
+            else:
+                self.c_pairs = [(ia, ib + (1 if ib >= insert_at else 0))
+                                for ia, ib in self.c_pairs]
+                if self.c_waist is not None and self.c_waist[1] >= insert_at:
+                    self.c_waist = (self.c_waist[0], self.c_waist[1] + 1)
+            self.c_moved = None
+            self._cstatus("Inserted a new dot on curve %s. Drag to adjust; "
+                          "re-pair if needed." % which)
+            self.curve_changed()
+            return True
+
+        # 2) Fallback: hit a pull line (between paired A/B dots) -> insert a
+        #    paired pair of dots, one on each curve.
+        if not self.sorted_pairs():
+            return False
+        hit = self._nearest_pull_line(pos, reach=float(CURVE_HIT_TOLERANCE))
+        if hit is None:
+            return False
+        ia, ib = hit
+        a = self._w(self.cA[ia])
+        b = self._w(self.cB[ib])
+        ax, ay, bx, by = a.x(), a.y(), b.x(), b.y()
+        dx, dy = bx - ax, by - ay
+        L2 = dx * dx + dy * dy
+        t = 0.0 if L2 < 1e-9 else min(max(
+            ((pos.x() - ax) * dx + (pos.y() - ay) * dy) / L2, 0.05), 0.95)
+        pA = self.cA[ia]
+        pB = self.cB[ib]
+        new_pt = ((1.0 - t) * pA[0] + t * pB[0],
+                  (1.0 - t) * pA[1] + t * pB[1])
+        insert_a = ia + 1
+        insert_b = ib + 1
+        self.cA.insert(insert_a, new_pt)
+        self.cB.insert(insert_b, new_pt)
+        new_pairs = []
+        for (xa, xb) in self.c_pairs:
+            na = xa + (1 if xa >= insert_a else 0)
+            nb = xb + (1 if xb >= insert_b else 0)
+            new_pairs.append((na, nb))
+        new_pairs.append((insert_a, insert_b))
+        self.c_pairs = sorted(set(new_pairs))
+        if self.c_waist is not None:
+            wa, wb = self.c_waist
+            self.c_waist = (wa + (1 if wa >= insert_a else 0),
+                            wb + (1 if wb >= insert_b else 0))
+        self.c_moved = None
+        self._cstatus("Inserted a new paired dot on the pull line. Drag to adjust.")
+        self.curve_changed()
+        return True
+
+    def _curve_remove_at(self, pos):
+        """Double-right-click: remove the nearest numbered curve dot (and any
+        pairs that used it), or remove the nearest pull-line pair if no dot is
+        close."""
+        hit_dot = self._nearest_curve_dot(pos, reach=self.CURVE_DOT_R + 8)
+        if hit_dot is not None:
+            which, idx = hit_dot
+            if which == 'A':
+                self.cA.pop(idx)
+                self.c_pairs = [(ia - (1 if ia > idx else 0), ib)
+                                for ia, ib in self.c_pairs if ia != idx]
+                if self.c_waist is not None and self.c_waist[0] == idx:
+                    self.c_waist = None
+                elif self.c_waist is not None and self.c_waist[0] > idx:
+                    self.c_waist = (self.c_waist[0] - 1, self.c_waist[1])
+            else:
+                self.cB.pop(idx)
+                self.c_pairs = [(ia, ib - (1 if ib > idx else 0))
+                                for ia, ib in self.c_pairs if ib != idx]
+                if self.c_waist is not None and self.c_waist[1] == idx:
+                    self.c_waist = None
+                elif self.c_waist is not None and self.c_waist[1] > idx:
+                    self.c_waist = (self.c_waist[0], self.c_waist[1] - 1)
+            self.c_moved = None
+            self.default_hip()
+            self.default_top()
+            self._cstatus("Removed a curve dot and its pull line(s).")
+            self.curve_changed()
+            return True
+        # No dot hit: try removing a whole pull-line pair.
+        hit = self._nearest_pull_line(pos, reach=float(CURVE_HIT_TOLERANCE))
+        if hit is None:
+            return False
+        self.c_pairs = [q for q in self.c_pairs if q != hit]
+        if self.c_waist == hit:
+            self.c_waist = None
+        self.c_moved = None
+        self.default_hip()
+        self.default_top()
+        self._cstatus("Removed a pull line.")
+        self.curve_changed()
+        return True
+
+    def _pick_curve(self, ev_pos):
+        def d2(uv):
+            wp = self._w(uv)
+            return (wp.x() - ev_pos.x()) ** 2 + (wp.y() - ev_pos.y()) ** 2
+
+        # H / T measurement dots take precedence over numbered curve dots.
+        markers = [('hip0', self.c_hip[0]), ('hip1', self.c_hip[1]),
+                   ('top0', self.c_top[0]), ('top1', self.c_top[1])]
+        best, best_d = None, (self.MEAS_R + 4) ** 2
+        for name, uv in markers:
+            d = d2(uv)
+            if d <= best_d:
+                best_d, best = d, name
+        if best is not None:
+            return best
+
+        cand = []
+        for i, uv in enumerate(self.cA):
+            cand.append(('cA%d' % i, uv))
+        for i, uv in enumerate(self.cB):
+            cand.append(('cB%d' % i, uv))
+        best, best_d = None, (self.CURVE_DOT_R + 5) ** 2
+        for name, uv in cand:
+            d = d2(uv)
+            if d <= best_d:
+                best_d, best = d, name
+        if best is not None:
+            return best
+
+        # Circle-X (on the narrowest line) — pickable in curve mode too.
+        if self.center_visible:
+            d = d2((self.center_u, self.center_v))
+            if d <= (self.CENTER_R + 4) ** 2:
+                return 'center'
+
+        rest = list(cand) + markers
+        for i, pt in enumerate(self.protect_active_points()):
+            rest.append(('protect%d' % i, pt))
+        if self.push_enabled:
+            rest.append(('push', (self.push_u, self.push_v)))
+        if self.push2_enabled:
+            rest.append(('push2', (self.push2_u, self.push2_v)))
+        if self.center_visible:
+            rest.append(('center', (self.center_u, self.center_v)))
+        best, best_d = None, self.HIT_R ** 2
+        for name, uv in rest:
+            d = d2(uv)
+            if d < best_d:
+                best_d, best = d, name
+        return best
+
+    def curve_drag(self, target, u, v):
+        """Drag-and-drop of a curve dot or a hip dot. Hip dots snap onto
+        nearby curve dots (so they sit cleanly on a waist-defining point)."""
+        if target.startswith('cA') or target.startswith('cB'):
+            i = int(target[2:])
+            pts = self.cA if target[1] == 'A' else self.cB
+            if i < len(pts):
+                pts[i] = (u, v)
+        elif target in ('hip0', 'hip1'):
+            # Snap to nearest curve dot; may not share a position with a T dot.
+            snap_r2 = (14.0 / max(min(self.disp_w, self.disp_h), 1)) ** 2
+            best_uv, best_d = (u, v), snap_r2
+            for pts in (self.cA, self.cB):
+                for puv in pts:
+                    if any((puv[0] - t[0]) ** 2 + (puv[1] - t[1]) ** 2 < 1e-10
+                           for t in self.c_top):
+                        continue
+                    d = (puv[0] - u) ** 2 + (puv[1] - v) ** 2
+                    if d < best_d:
+                        best_d, best_uv = d, puv
+            self.c_hip[int(target[3])] = best_uv
+            self.c_hip_set = True
+        elif target in ('top0', 'top1'):
+            # Snap to nearest curve dot; may not share a position with an H dot.
+            snap_r2 = (14.0 / max(min(self.disp_w, self.disp_h), 1)) ** 2
+            best_uv, best_d = (u, v), snap_r2
+            for pts in (self.cA, self.cB):
+                for puv in pts:
+                    if any((puv[0] - h_[0]) ** 2 + (puv[1] - h_[1]) ** 2 < 1e-10
+                           for h_ in self.c_hip):
+                        continue
+                    d = (puv[0] - u) ** 2 + (puv[1] - v) ** 2
+                    if d < best_d:
+                        best_d, best_uv = d, puv
+            self.c_top[int(target[3])] = best_uv
+            self.c_top_set = True
+        self.c_moved = None
+
+    # --- painting ---
+    def _curve_poly(self, which, n_per=14):
+        pts = self.curve_pts_px(which)
+        if len(pts) < 2:
+            return []
+        a = np.linspace(0.0, len(pts) - 1.0, (len(pts) - 1) * n_per + 1)
+        c = hermite_curve(pts, a)
+        w, h = max(self.img_w, 1), max(self.img_h, 1)
+        return [self.img_norm_to_widget(x / w, y / h) for x, y in c]
+
+    def _paint_curve(self, p):
+        if not self.guides_visible:
+            return
+        w, h = max(self.img_w, 1), max(self.img_h, 1)
+
+        def px2w(pt):
+            return self.img_norm_to_widget(pt[0] / w, pt[1] / h)
+
+        # curves
+        for which, col in (('A', self.CURVE_A_COLOR), ('B', self.CURVE_B_COLOR)):
+            poly = self._curve_poly(which)
+            p.setPen(QPen(col, 2))
+            for i in range(len(poly) - 1):
+                p.drawLine(poly[i], poly[i + 1])
+        # 'Override curve' spans: dashed chord across each flattened stretch
+        # (the projected curve between the two dots is pulled towards it).
+        for which in ('A', 'B'):
+            opts = self.curve_pts_px(which)
+            for (i, j) in self.override_spans(which):
+                if 0 <= i < j < len(opts):
+                    p.setPen(QPen(QColor(255, 255, 255, 160), 1, Qt.DashLine))
+                    p.drawLine(self._w(opts[i]), self._w(opts[j]))
+        # rubber band to the cursor while drawing
+        if self.c_state in (1, 2) and self.c_cursor is not None:
+            pts = self.cA if self.c_state == 1 else self.cB
+            if pts:
+                col = self.CURVE_A_COLOR if self.c_state == 1 else self.CURVE_B_COLOR
+                p.setPen(QPen(col, 1, Qt.DotLine))
+                p.drawLine(self._w(pts[-1]), self._w(self.c_cursor))
+
+        # pull lines (+ the reach, as faint ticks beyond the curves)
+        pairs = self.sorted_pairs()
+        wpair = self.waist_pair()
+        if pairs and len(self.cA) and len(self.cB):
+            A = self.curve_pts_px('A')
+            B = self.curve_pts_px('B')
+            for ia, ib in pairs:
+                a, b = A[ia], B[ib]
+                d = b - a
+                p.setPen(QPen(QColor(255, 255, 255, 70), 1, Qt.DotLine))
+                p.drawLine(px2w(a - self.c_reach * d), px2w(a))
+                p.drawLine(px2w(b), px2w(b + self.c_reach * d))
+                # Highlight the envelope pair (closest to geometric narrowest).
+                if (ia, ib) == wpair and self.c_waist is not None:
+                    p.setPen(QPen(QColor(255, 60, 200, 230), 3, Qt.DashLine))
+                else:
+                    p.setPen(QPen(QColor(255, 255, 255, 170), 2, Qt.DashLine))
+                p.drawLine(px2w(a), px2w(b))
+        # Geometric (or manual) narrowest line — drawn independently of pairs
+        # so a dot-to-segment waist is visible even when it is not a pair.
+        wp_pts = self.waist_points_px()
+        if wp_pts is not None:
+            a = px2w(wp_pts[0])
+            b = px2w(wp_pts[1])
+            p.setPen(QPen(QColor(255, 40, 40, 240), 3, Qt.DashLine))
+            p.drawLine(a, b)
+            p.setFont(QFont("Sans", 8, QFont.Bold))
+            p.setPen(QColor(255, 40, 40))
+            p.drawText((a.x() + b.x()) // 2 - 24, (a.y() + b.y()) // 2 - 6, "narrowest")
+
+        # Underarm ↔ opposite-hip diagonals (same idea as the box method).
+        # Their crossing is a robust visual centre for leaning / side poses.
+        if self.torso_center_visible:
+            ends = self.curve_diagonal_endpoints()
+            if ends is not None:
+                p.setPen(QPen(QColor(255, 255, 255, 160), 1, Qt.DotLine))
+                for (p0, p1_) in ends:
+                    p.drawLine(self._w(p0), self._w(p1_))
+
+        # Red circle-X on the narrowest line (pull bias control).
+        if self.center_visible:
+            cw = self.img_norm_to_widget(self.center_u, self.center_v)
+            p.setPen(QPen(self.CENTER_COLOR, 3))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(cw, self.CENTER_R, self.CENTER_R)
+            r = self.CENTER_R
+            p.drawLine(cw.x() - r, cw.y() - r, cw.x() + r, cw.y() + r)
+            p.drawLine(cw.x() - r, cw.y() + r, cw.x() + r, cw.y() - r)
+
+        # where the narrowest line ended up after the pull
+        if self.c_moved is not None:
+            p.setPen(QPen(QColor(80, 255, 120, 240), 3, Qt.DashLine))
+            p.drawLine(px2w(self.c_moved[0]), px2w(self.c_moved[1]))
+
+        # dots (50% transparent so underlying contours stay visible)
+        p.setFont(QFont("Sans", 7, QFont.Bold))
+        for which, pts, col in (('A', self.cA, self.CURVE_A_COLOR), ('B', self.cB, self.CURVE_B_COLOR)):
+            fill = QColor(col)
+            fill.setAlpha(128)
+            for i, uv in enumerate(pts):
+                wp = self._w(uv)
+                pending = (self.c_pending == (which, i))
+                edge = QColor(255, 255, 0, 200) if pending else QColor(255, 255, 255, 128)
+                p.setPen(QPen(edge, 3 if pending else 2))
+                p.setBrush(fill)
+                p.drawEllipse(wp, self.CURVE_DOT_R, self.CURVE_DOT_R)
+                p.setPen(QColor(0, 0, 0, 160))
+                p.drawText(wp.x() - 3, wp.y() + 3, str(i + 1))
+
+        # Top ("T") line — optional ceiling: no pull above this line.
+        tp = [self._w(self.c_top[0]), self._w(self.c_top[1])]
+        p.setPen(QPen(QColor(255, 255, 255, 100), 1, Qt.DotLine))
+        p.drawLine(tp[0], tp[1])
+        p.setPen(QPen(QColor(255, 255, 255, 128), 2))
+        p.setBrush(QColor(0, 0, 0, 128))
+        for q in tp:
+            p.drawEllipse(q, self.MEAS_R, self.MEAS_R)
+        p.setPen(QColor(255, 255, 255, 180))
+        p.setFont(QFont("Sans", 7, QFont.Bold))
+        for q in tp:
+            p.drawText(q.x() - 3, q.y() + 3, "T")
+
+        # Hip ("H") dots
+        hp = [self._w(self.c_hip[0]), self._w(self.c_hip[1])]
+        p.setPen(QPen(QColor(255, 255, 255, 100), 1, Qt.DotLine))
+        p.drawLine(hp[0], hp[1])
+        p.setPen(QPen(QColor(255, 255, 255, 128), 2))
+        p.setBrush(QColor(0, 0, 0, 128))
+        for q in hp:
+            p.drawEllipse(q, self.MEAS_R, self.MEAS_R)
+        p.setPen(QColor(255, 255, 255, 180))
+        p.setFont(QFont("Sans", 7, QFont.Bold))
+        for q in hp:
+            p.drawText(q.x() - 3, q.y() + 3, "H")
 
     # ---------- auto center-x ----------
     def find_center_x(self, method, tolerance=20):
@@ -2023,12 +3798,16 @@ class WarpEditor(QMainWindow):
     def __init__(self):
         super().__init__()
 
-        self._base_title = "Waist Pull Editor (diagonal pulls)"
+        self._base_title = "Waist Pull Editor (diagonal pulls / curve pull)"
         self.setWindowTitle(self._base_title)
         
         self.img = None
         self.result = None
         self.preview_windows = []
+        self._rig = None
+        self._rig_key = None
+        self._target_fit_raw = None       # raw pull the projected curve is fitted at
+        self._target_fit_shown = None
 
         self.canvas = WarpCanvas(self)
 
@@ -2085,6 +3864,8 @@ class WarpEditor(QMainWindow):
         self.pancake_strength_slider.setRange(0, 2000)
         self.pancake_strength_slider.setValue(50)
         self.pancake_strength_slider.valueChanged.connect(self._on_pancake_strength_changed)
+        self.pancake_label = QLabel()
+        self._update_pancake_label()
 
         self.pancake_check = QCheckBox("Enable pancake zone (yellow + brown dots)")
         self.pancake_check.setChecked(False)
@@ -2097,6 +3878,31 @@ class WarpEditor(QMainWindow):
         self.pancake_visible_check = QCheckBox("Show pancake zone")
         self.pancake_visible_check.setChecked(True)
         self.pancake_visible_check.toggled.connect(self._on_pancake_visible_toggled)
+
+        # "Override curve" text (visible in curve pull mode only): flatten
+        # spans straighten the PROJECTED curve between dot pairs ("O7 O8",
+        # chord projection inside CurveRig) and pull magnifiers ("B6 2")
+        # multiply the pull near a dot. Comma-separated; letters:
+        # O = orange curve (B), B = blue curve (A).
+        self.override_box = QWidget()
+        _ov = QVBoxLayout(self.override_box)
+        _ov.setContentsMargins(0, 0, 0, 0)
+        _ov.addWidget(QLabel("Override curve (flatten / pull x)"))
+        self.override_edit = QLineEdit()
+        self.override_edit.setPlaceholderText("B6 2, O7 O8, B5 B6")
+        self.override_edit.setToolTip(
+            "Comma-separated entries, two forms mixed freely:\n"
+            "  'O7 O8'  override curve - the PROJECTED curve between the two\n"
+            "           dots is straightened to the chord (amount = Pancake\n"
+            "           strength: 0 = off, slider 100 = fully straight)\n"
+            "  'B6 2'   pull magnifier - the pull near blue dot 6 is 2x as\n"
+            "           strong towards the centre (decimals ok; <1 softens,\n"
+            "           0 freezes that dot; fades out at the neighbouring dots)\n"
+            "Letters: B = blue curve, O = orange curve; numbers = the numbers\n"
+            "shown on the dots. Applies to Auto Dataset fits automatically.")
+        self.override_edit.textChanged.connect(self._on_override_text_changed)
+        _ov.addWidget(self.override_edit)
+        self.override_box.setVisible(False)
 
         self.auto_tol_spin = QSpinBox()
         self.auto_tol_spin.setRange(1, 100)
@@ -2143,10 +3949,18 @@ class WarpEditor(QMainWindow):
         self.ratio_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.ratio_label.setMinimumWidth(260)
 
+        # Curve-pull controls are built after the widgets they touch at
+        # startup (the default pull method is Curve pull, and switching to
+        # it here already refreshes the ratio label).
+        self._build_curve_controls()
+
         self.btn_load    = QPushButton("Load image...")
         self.btn_update  = QPushButton("Update")
         self.btn_autofit = QPushButton("Auto fit WHR")
         self.btn_preview = QPushButton("Preview")
+        self.btn_debug   = QPushButton("Debug Curves")
+        self.btn_debug.setToolTip("Write debug-curves.txt (next to the loaded image) with the numbered-dot "
+                                  "curves and the projected curves.")
         self.btn_revert  = QPushButton("Revert")
         self.btn_save    = QPushButton("Save result...")
         self.btn_dataset = QPushButton("Auto Dataset...")
@@ -2154,6 +3968,7 @@ class WarpEditor(QMainWindow):
         self.btn_update.clicked.connect(self.update_result)
         self.btn_autofit.clicked.connect(self._on_auto_fit_whr)
         self.btn_preview.clicked.connect(self.open_preview_window)
+        self.btn_debug.clicked.connect(self.debug_curves)
         self.btn_revert.clicked.connect(self.revert)
         self.btn_save.clicked.connect(self.save_result)
         self.btn_dataset.clicked.connect(self.open_auto_dataset)
@@ -2161,6 +3976,10 @@ class WarpEditor(QMainWindow):
         right = QWidget()
         rlay = QVBoxLayout(right)
         rlay.addWidget(self.btn_load)
+
+        rlay.addWidget(QLabel("Pull method"))
+        rlay.addWidget(self.method_combo)
+        rlay.addWidget(self.curve_group)
 
         rlay.addWidget(QLabel("Pull strength (slider)"))
         rlay.addWidget(self.strength_slider)
@@ -2192,7 +4011,8 @@ class WarpEditor(QMainWindow):
         rlay.addWidget(self.protect_count_spin)
 
         rlay.addSpacing(12)
-        rlay.addWidget(QLabel("Pancake strength (yellow -> slash)"))
+        rlay.addWidget(self.override_box)
+        rlay.addWidget(self.pancake_label)
         rlay.addWidget(self.pancake_strength_slider)
         rlay.addWidget(self.pancake_check)
         rlay.addWidget(self.pancake_outside_check)
@@ -2250,6 +4070,7 @@ class WarpEditor(QMainWindow):
         blay.addWidget(self.btn_update)
         blay.addWidget(self.btn_revert)
         blay.addWidget(self.btn_preview)
+        blay.addWidget(self.btn_debug)
         blay.addWidget(self.btn_save)
         blay.addWidget(self.btn_dataset)
 
@@ -2265,6 +4086,785 @@ class WarpEditor(QMainWindow):
         h.addWidget(side, 0)
         self.setCentralWidget(central)
 
+    # ---------- curve pull: controls ----------
+    def _build_curve_controls(self):
+        self.method_combo = QComboBox()
+        for m in PULL_METHODS:
+            self.method_combo.addItem(m)
+        self.method_combo.currentIndexChanged.connect(self._on_method_changed)
+
+        self.curve_draw_btn = QPushButton("1. Draw curves (side A, then side B)")
+        self.curve_pair_btn = QPushButton("2. Pair dots (A dot, then B dot)")
+        self.curve_autopair_btn = QPushButton("Auto-pair dots in order")
+        self.curve_waist_btn = QPushButton("3. Pick narrowest line")
+        self.curve_find_waist_btn = QPushButton("Find narrowest line")
+        self.curve_find_waist_btn.setToolTip(
+            "Re-run the automatic narrowest-line search (shortest distance "
+            "between the two curves) and drop any manually picked line.")
+        self.curve_finish_btn = QPushButton("Finish current step (Enter)")
+        self.curve_clear_btn = QPushButton("Clear curves")
+        self.curve_draw_btn.clicked.connect(lambda: self.canvas.curve_begin_draw())
+        self.curve_pair_btn.clicked.connect(lambda: self.canvas.curve_begin_pair())
+        self.curve_autopair_btn.clicked.connect(self._on_curve_autopair)
+        self.curve_waist_btn.clicked.connect(lambda: self.canvas.curve_begin_waist())
+        self.curve_find_waist_btn.clicked.connect(self._on_curve_find_waist)
+        self.curve_finish_btn.clicked.connect(lambda: self.canvas.curve_finish())
+        self.curve_clear_btn.clicked.connect(lambda: self.canvas.curve_clear())
+
+        self.reach_spin = QSpinBox()
+        self.reach_spin.setRange(5, 150)
+        self.reach_spin.setValue(25)
+        self.reach_spin.setSuffix(" %")
+        self.reach_spin.valueChanged.connect(self._on_reach_changed)
+
+        self.hold_spin = QSpinBox()
+        self.hold_spin.setRange(0, 40)
+        self.hold_spin.setValue(int(round(EDGE_HOLD * 100)))
+        self.hold_spin.setSuffix(" %")
+        self.hold_spin.setToolTip(
+            "Content this far outside the curves moves together with them, so a "
+            "silhouette lying a little outside your dots is pulled as far as the dots.")
+        self.hold_spin.valueChanged.connect(self._on_hold_changed)
+
+        self.curve_status = QLabel("Choose 'Draw curves' to begin.")
+        self.curve_status.setWordWrap(True)
+        self.curve_status.setStyleSheet(
+            "QLabel { background:#111; color:#cde; padding:6px; border:1px solid #444; }")
+
+        self.curve_group = QWidget()
+        g = QVBoxLayout(self.curve_group)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.addWidget(self.curve_draw_btn)
+        g.addWidget(self.curve_pair_btn)
+        g.addWidget(self.curve_autopair_btn)
+        g.addWidget(self.curve_waist_btn)
+        g.addWidget(self.curve_find_waist_btn)
+        g.addWidget(self.curve_finish_btn)
+        g.addWidget(self.curve_clear_btn)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Reach beyond curves"))
+        row.addWidget(self.reach_spin)
+        g.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Edge hold outside curves"))
+        row.addWidget(self.hold_spin)
+        g.addLayout(row)
+        g.addWidget(self.curve_status)
+        self.curve_group.setVisible(False)
+        # Curve pull is the default pull method.
+        self.method_combo.setCurrentIndex(1)
+
+    def set_curve_status(self, text):
+        self.curve_status.setText(text)
+
+    def _on_curve_autopair(self):
+        if not self.canvas.curve_auto_pair():
+            self.set_curve_status("Auto-pair needs both curves drawn (at least 2 dots each). "
+                                  "Use 'Pair dots' for manual pairing.")
+
+    def _on_curve_find_waist(self):
+        """'Find narrowest line': drop the manual pick and re-run the
+        automatic (geometric) narrowest-line search."""
+        c = self.canvas
+        c.c_waist = None
+        c.curve_changed()
+        self.set_curve_status(
+            "Narrowest line found again (geometric shortest distance between "
+            "the two curves). Override it with '3. Pick narrowest line'.")
+
+    def _on_override_text_changed(self, text):
+        self.canvas.set_curve_overrides_text(text)
+        self.canvas.curve_changed()
+        bad = list(getattr(self.canvas, "_overrides_bad", []))
+        if bad:
+            self.set_curve_status(
+                "Override curve: ignored %s. Use 'B6 2' (magnify the pull near "
+                "a dot) or 'O7 O8' (straighten the projected curve between two "
+                "dots), comma-separated; letters B = blue curve, O = orange curve."
+                % ", ".join("'%s'" % b for b in bad[:3]))
+        else:
+            mags = self.canvas.magnifier_entries()
+            spans = (len(self.canvas.override_spans("A"))
+                     + len(self.canvas.override_spans("B")))
+            if mags or spans:
+                self.set_curve_status(
+                    "Override curve: %d pull magnifier(s), %d flatten span(s) "
+                    "active (strength %.2f)." % (len(mags), spans,
+                                                 self._override_strength()))
+
+    def _on_reach_changed(self, value):
+        self.canvas.c_reach = value / 100.0
+        self.canvas.c_moved = None
+        self.canvas.update()
+
+    def _on_hold_changed(self, value):
+        self.canvas.c_hold = value / 100.0
+        self.canvas.c_moved = None
+        self.canvas.update()
+
+    def _on_method_changed(self, _idx=None):
+        curve = (self.method_combo.currentText() == PULL_METHODS[1])
+        if curve == self.canvas.curve_mode:
+            return
+        self.canvas.curve_mode = curve
+        self.canvas.c_moved = None
+        self.canvas.c_state = 0
+        self.canvas.unsetCursor()
+        self.curve_group.setVisible(curve)
+        if getattr(self, "override_box", None) is not None:
+            self.override_box.setVisible(curve)
+        # Controls that only make sense for the box method.
+        for wdg in (self.center_method_combo, self.auto_center_btn, self.auto_tol_spin,
+                    self.pull_mode_combo, self.iter_spin, self.falloff_combo):
+            wdg.setEnabled(not curve)
+        # Circle-X and underarm↔hip diagonals are useful in both modes.
+        self.center_check.setEnabled(True)
+        self.torso_center_check.setEnabled(True)
+        if curve:
+            self._box_strength_max = self.strength_max.value()
+            self.strength_max.setValue(2.0)     # curve pull: 2 is already ~96% closed
+        else:
+            self.strength_max.setValue(getattr(self, "_box_strength_max", 6.0))
+        self._sync_pancake_slider()
+        self.refresh_ratio()
+        self.canvas.update()
+
+    # ---------- curve pull: geometry ----------
+    def _n_iter(self):
+        """Number of warp passes: the curve pull is exact in one pass."""
+        return 1 if self.canvas.curve_mode else self.iter_spin.value()
+
+    def _parsed_overrides(self):
+        """Override flatten spans for CurveRig: [(side, i, j), ...] with
+        0-based dot indices (side 'A' = blue curve, 'B' = orange curve).
+        The canvas stores the spans per side as (i, j) pairs; the rig and
+        the debug report need the side spelled out in each entry."""
+        c = self.canvas
+        out = []
+        for side in ("A", "B"):
+            for (i, j) in c.override_spans(side):
+                out.append((side, int(i), int(j)))
+        return tuple(out)
+
+    def _override_strength(self):
+        """Override-curve strength: the Pancake strength slider, limited to
+        0..1 (0 = no change, 1 = the projected curve becomes straight)."""
+        return float(min(max(getattr(self.canvas, "pancake_strength", 0.0), 0.0), 1.0))
+
+    def _curve_rig(self):
+        """Current CurveRig, or None if the curves / lines are not ready."""
+        c = self.canvas
+        if self.img is None:
+            return None
+        pairs = c.sorted_pairs()
+        if len(pairs) < 2 or len(c.cA) < 2 or len(c.cB) < 2:
+            return None
+        h, w = self.img.shape[:2]
+        wp = c.waist_pair()
+        k = pairs.index(wp) if wp in pairs else 0
+        ovr = self._parsed_overrides()
+        key = (c.curve_key(w, h, k), ovr)
+        if getattr(self, "_rig_key", None) != key:
+            w_, h_ = max(c.img_w, 1), max(c.img_h, 1)
+            top_px = np.array(c.c_top, dtype=np.float64) * [w_, h_]
+            hip_px = np.array(c.c_hip, dtype=np.float64) * [w_, h_]
+            self._rig = CurveRig(c.curve_pts_px('A'), c.curve_pts_px('B'),
+                                 pairs, k, c.c_reach, bias=c.narrowest_bias(),
+                                 top_pts=top_px, overrides=ovr, hold=c.c_hold,
+                                 hip_pts=hip_px)
+            self._rig_key = key
+        self._rig.ov_w = self._override_strength()
+        return self._rig if self._rig.ok else None
+
+    def _protect_atten(self, px, py):
+        """1 - protected-zone mask at the given pixel positions (same zones
+        and falloff as the box method)."""
+        zones = self.canvas.protect_active_points()
+        if not zones:
+            return np.ones_like(px, dtype=np.float64)
+        pr_px = self.canvas.protect_radius_px()
+        if pr_px <= 1e-3:
+            return np.ones_like(px, dtype=np.float64)
+        h, w = self.img.shape[:2]
+        mask = np.zeros_like(px, dtype=np.float64)
+        for zu, zv in zones:
+            d = np.hypot(px - zu * w, py - zv * h)
+            m = np.clip(d / pr_px, 0.0, 1.0)
+            zm = np.clip((1.0 - curve_smoothstep(m)) * 10.0, 0.0, 1.0)
+            mask = np.maximum(mask, zm)
+        return 1.0 - mask
+
+    def _magnifier_atten(self):
+        """Spatial pull multiplier from the 'Override curve' magnifier
+        entries ('B6 2' = pull twice as hard near blue dot 6). Weight 1 at
+        the dot, fading smoothly to 0 at its neighbouring dots on the same
+        curve (radius = mean length of the adjacent curve segments), so
+        unlisted neighbours keep their normal pull; several entries multiply.
+        Like the protected zones this is evaluated at the destination pixel
+        position, and it multiplies the pull AFTER the envelope, so it can
+        never create pull outside the T..H range."""
+        if self.img is None:
+            return None
+        c = self.canvas
+        entries = []
+        h, w = self.img.shape[:2]
+        for which, pts_norm in (("A", c.cA), ("B", c.cB)):
+            facs = c.c_mag.get(which) or {}
+            if not facs or not pts_norm:
+                continue
+            pts = np.asarray(pts_norm, dtype=np.float64) * [w, h]
+            n = len(pts)
+            for i, m in facs.items():
+                i = int(i)
+                if not (0 <= i < n):
+                    continue
+                ds = []
+                if i > 0:
+                    ds.append(float(np.linalg.norm(pts[i] - pts[i - 1])))
+                if i < n - 1:
+                    ds.append(float(np.linalg.norm(pts[i + 1] - pts[i])))
+                r = float(np.mean(ds)) if ds else 0.15 * min(w, h)
+                entries.append((float(pts[i, 0]), float(pts[i, 1]),
+                                float(min(max(m, 0.0), 10.0)), max(r, 8.0)))
+        if not entries:
+            return None
+
+        def atten(x, y):
+            x = np.asarray(x, dtype=np.float64)
+            y = np.asarray(y, dtype=np.float64)
+            out = np.ones_like(x)
+            for px, py, m, r in entries:
+                d = np.hypot(x - px, y - py)
+                wgt = 0.5 * (1.0 + np.cos(np.pi * np.clip(d / r, 0.0, 1.0)))
+                out = out * (1.0 + (m - 1.0) * wgt)
+            return out
+
+        return atten
+
+    def _curve_attens(self):
+        """Combined spatial multiplier for the curve pull: protected zones
+        and 'Override curve' pull magnifiers (multiplied together)."""
+        fns = []
+        if self.canvas.protect_active_points():
+            fns.append(self._protect_atten)
+        mag = self._magnifier_atten()
+        if mag is not None:
+            fns.append(mag)
+        if not fns:
+            return None
+        if len(fns) == 1:
+            return fns[0]
+
+        def combined(x, y):
+            out = fns[0](x, y)
+            for f in fns[1:]:
+                out = out * f(x, y)
+            return out
+
+        return combined
+
+    def _curve_maps(self, X, Y, w, h, strength, profile):
+        rig = self._curve_rig()
+        if rig is None:
+            return None
+        return rig.maps(X, Y, strength, profile, self._curve_attens())
+
+    def _curve_track(self, P, strength, profile):
+        rig = self._curve_rig()
+        if rig is None:
+            return np.asarray(P, dtype=np.float64).reshape(-1, 2)
+        return rig.track(P, strength, profile, self._curve_attens())
+
+    def _curve_inside_mask(self, X, Y):
+        rig = self._curve_rig()
+        if rig is None:
+            return np.zeros(np.shape(X), dtype=bool)
+        return rig.inside_mask(X, Y)
+
+    def _curve_baseline(self):
+        """Counterpart of the box method's baseline: the two ends of the
+        narrowest pull line, and the hip size from the black hip dots."""
+        if self.img is None or self._curve_rig() is None:
+            return ("Curve pull: draw the two curves and make at least two "
+                    "pull lines first (steps 1 and 2).")
+        pts = self.canvas.waist_points_px()
+        waist_0 = float(np.linalg.norm(pts[1] - pts[0]))
+        _, hip_px, _, _, _ = self.canvas.curve_ratio_values()
+        if hip_px <= 1e-6 or waist_0 <= 1e-6:
+            return "could not measure the waist line or the hip dots."
+        return {"waist": waist_0, "hip": hip_px, "ratio": waist_0 / hip_px, "pts": pts}
+
+    def _update_curve_moved(self, strength):
+        """Remember where the narrowest line's ends ended up (shown in green)."""
+        pts = self.canvas.waist_points_px()
+        if pts is None or self._curve_rig() is None:
+            self.canvas.c_moved = None
+            return
+        h, w = self.img.shape[:2]
+        moved, _ok = self._track_points(pts, strength, self._make_profile(),
+                                        self._n_iter(), w, h)
+        self.canvas.c_moved = np.asarray(moved, dtype=np.float64)
+
+    def _curve_info_line(self):
+        c = self.canvas
+        pairs = c.sorted_pairs()
+        wp = c.waist_pair()
+        if not pairs:
+            return "Curve pull: no pull lines yet"
+        k = pairs.index(wp) + 1 if wp in pairs else 0
+        n_ov = len(c.override_spans("A")) + len(c.override_spans("B"))
+        extra = ", %d override span(s)" % n_ov if n_ov else ""
+        fit = getattr(self, "_target_fit_raw", None)
+        if fit is not None:
+            smax = max(self.strength_max.value(), 1e-9)
+            pct = 100.0 * min(max(fit, 0.0), smax) / smax
+            extra += ", projected fit %.0f%% pull (target %.2f)" % (
+                pct, self.target_whr_slider.value() / 100.0)
+        return "Pull lines: %d, narrowest = line %d%s" % (len(pairs), k, extra)
+
+    # ---------- target curve (projected outline) + Debug Curves ----------
+    TARGET_PER_SEGMENT = 24         # curve samples between two neighbouring dots
+    TARGET_BOX_ROWS = 48            # rows scanned for the box method
+
+    def _raw_strength(self):
+        return self.strength_slider.value() / 1000.0 * self.strength_max.value()
+
+    def _target_key(self):
+        """Everything the projected outline depends on. While this is
+        unchanged the previously computed curves are reused."""
+        c = self.canvas
+        h, w = self.img.shape[:2]
+        k = [id(self.img), w, h, self.strength_slider.value(), self.strength_max.value(),
+             self.profile_combo.currentIndex(), self.profile_exp.value(), self._n_iter(),
+             self.falloff_combo.currentText(), self.pull_mode_combo.currentText(),
+             self.auto_tol_spin.value(), c.curve_mode, c.push_enabled, c.push2_enabled,
+             (c.push_u, c.push_v, c.push2_u, c.push2_v),
+             getattr(c, "pancake_strength", None),
+             getattr(c, "pancake_outside_guides", None),
+             tuple(tuple(q) for q in c.protect_active_points()), c.protect_radius_px(),
+             self.target_whr_slider.value()]
+        if c.curve_mode:
+            rig = self._curve_rig()
+            k += [rig is not None, getattr(self, "_rig_key", None), tuple(c.cA),
+                  tuple(c.cB), tuple(c.c_pairs), tuple(c.c_hip), tuple(c.c_top),
+                  tuple(c.override_spans("A")), tuple(c.override_spans("B")),
+                  tuple(sorted((c.c_mag.get("A") or {}).items())),
+                  tuple(sorted((c.c_mag.get("B") or {}).items()))]
+        else:
+            k += [c.corner_TL, c.corner_TR, c.corner_BL, c.corner_BR,
+                  c.center_u, c.center_v]
+        return repr(k)
+
+    def target_curves_for_paint(self, dragging=False):
+        """Called by the canvas on every repaint (also while dots are being
+        dragged: recomputing takes ~2-10 ms). None = nothing to draw."""
+        if self.img is None:
+            return None
+        if not self.canvas.curve_mode and self._raw_strength() <= 1e-9:
+            return None
+        key = self._target_key()
+        cached = getattr(self, "_target_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        try:
+            tc = self.compute_target_curves()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            tc = None
+        self._target_cache = (key, tc)
+        return tc
+
+    def compute_target_curves(self):
+        """Where the body outline between the T and H dots (curve pull), or
+        between the box's top and bottom edge (box squeeze), ends up with the
+        current pull settings. Returns {'mode', 'sides': [{'name', 'src',
+        'dst', ...}, ...], ...} or None.
+
+        'src' points lie on the outline BEFORE the pull; 'dst' is the same
+        points after it, obtained with the very same tracking the Auto fit
+        uses, so the dotted line matches the rendered result.
+
+        Curve pull: the pull strength is fitted (same tracking as Auto fit
+        WHR) so the projected waist line hits the target waist-to-hip ratio
+        from the target slider, and the dotted preview follows that slider."""
+        if self.img is None:
+            return None
+        h, w = self.img.shape[:2]
+        profile = self._make_profile()
+        n_iter = self._n_iter()
+        if self.canvas.curve_mode:
+            sides, why = self._target_sides_curve()
+            if not sides:
+                self._target_fit_raw = None
+                self._target_why = why
+                return None
+            raw = self._fit_strength_for_target()
+            if raw is None:
+                self._target_fit_raw = None
+                self._target_why = ("Curve pull: the projected fit needs a "
+                                    "measurable waist line and hip dots.")
+                return None
+            self._target_fit_raw = raw
+            if getattr(self, "_target_fit_shown", None) != raw:
+                self._target_fit_shown = raw
+                self.refresh_ratio()
+        else:
+            self._target_fit_raw = None
+            raw = self._raw_strength()
+            sides, why = self._target_sides_box(w, h)
+            if not sides:
+                self._target_why = why
+                return None
+        pts = np.concatenate([s["src"] for s in sides], axis=0)
+        moved, _ok = self._track_points(pts, raw, profile, n_iter, w, h)
+        k = 0
+        for s in sides:
+            n = len(s["src"])
+            s["dst"] = np.asarray(moved[k:k + n], dtype=np.float64)
+            k += n
+        self._target_why = ""
+        tc = {"mode": "curve" if self.canvas.curve_mode else "box", "sides": sides,
+              "strength": raw, "n_iter": n_iter, "w": w, "h": h}
+        if self.canvas.curve_mode:
+            tc["fit_raw"] = raw
+        return tc
+
+    def _fit_strength_for_target(self):
+        """Curve pull: raw pull strength for which the moved waist line is
+        exactly target WHR x hip-dot width long (the same tracking the Auto
+        fit uses, so the projected curve matches what Auto fit WHR would
+        produce). Returns 0.0 when the target is at/above the natural ratio,
+        the max pull when even that cannot reach the target, or None when the
+        waist line / hip dots are not measurable."""
+        c = self.canvas
+        pts = c.waist_points_px()
+        hip_px = c.curve_ratio_values()[1]
+        if pts is None or hip_px <= 1e-6:
+            return None
+        waist_0 = float(np.linalg.norm(pts[1] - pts[0]))
+        if waist_0 <= 1e-6:
+            return None
+        target = self.target_whr_slider.value() / 100.0
+        if target * hip_px >= waist_0:
+            return 0.0                    # already narrower than the target
+        smax = max(float(self.strength_max.value()), 1e-6)
+        profile = self._make_profile()
+        h, w = self.img.shape[:2]
+
+        def waist_at(raw):
+            moved, _ok = self._track_points(pts, raw, profile, self._n_iter(), w, h)
+            return float(np.linalg.norm(moved[1] - moved[0]))
+
+        goal = target * hip_px
+        if waist_at(smax) > goal:
+            return smax                   # even the strongest pull stays wider
+        lo, hi = 0.0, smax                # the waist narrows as the pull grows
+        for _ in range(36):
+            mid = 0.5 * (lo + hi)
+            if waist_at(mid) > goal:
+                lo = mid
+            else:
+                hi = mid
+        return lo if abs(waist_at(lo) - goal) <= abs(waist_at(hi) - goal) else hi
+
+    def _target_sides_curve(self):
+        c = self.canvas
+        if len(c.cA) < 2 or len(c.cB) < 2:
+            return [], "Both curves need at least 2 numbered dots."
+        if self._curve_rig() is None:
+            return [], "No pull region yet (needs at least 2 pull lines)."
+        dense = {}
+        for which in ("A", "B"):
+            pts = c.curve_pts_px(which)
+            a = np.linspace(0.0, len(pts) - 1.0, (len(pts) - 1) * self.TARGET_PER_SEGMENT + 1)
+            dense[which] = (a, hermite_curve(pts, a))
+        wh = np.array([max(c.img_w, 1), max(c.img_h, 1)], dtype=np.float64)
+        T = np.array(c.c_top, dtype=np.float64) * wh
+        H = np.array(c.c_hip, dtype=np.float64) * wh
+
+        def nearest(which, q):
+            d = np.hypot(*(dense[which][1] - q).T)
+            i = int(np.argmin(d))
+            return i, float(d[i])
+
+        def assign(D):
+            """Which of the two dots belongs to curve A and which to B (the
+            assignment with the smaller total distance to the curves)."""
+            a0, da0 = nearest("A", D[0])
+            b1, db1 = nearest("B", D[1])
+            a1, da1 = nearest("A", D[1])
+            b0, db0 = nearest("B", D[0])
+            if da0 + db1 <= da1 + db0:
+                return (a0, b1), (D[0], D[1])
+            return (a1, b0), (D[1], D[0])
+
+        (tA, tB), (T_A, T_B) = assign(T)
+        (hA, hB), (H_A, H_B) = assign(H)
+        sides = []
+        for name, iT, iH, dT, dH in (("A", tA, hA, T_A, H_A), ("B", tB, hB, T_B, H_B)):
+            if iT == iH:
+                continue
+            idx = np.arange(iT, iH + 1) if iT < iH else np.arange(iT, iH - 1, -1)
+            sides.append({"name": name, "src": dense[name][1][idx].copy(),
+                          "param": dense[name][0][idx].copy(), "T": dT, "H": dH})
+        if len(sides) < 2:
+            return [], "The T and H dots sit on the same spot of a curve."
+        return sides, ""
+
+    def _target_sides_box(self, w, h):
+        """Box method: scan rows from the box's top edge to its bottom edge
+        and take the first / last non-background pixel as the left / right
+        outline (the same background test the waist finders use)."""
+        c = self.canvas
+        TL = np.array(c.corner_TL, dtype=np.float64) * [w, h]
+        TR = np.array(c.corner_TR, dtype=np.float64) * [w, h]
+        BL = np.array(c.corner_BL, dtype=np.float64) * [w, h]
+        BR = np.array(c.corner_BR, dtype=np.float64) * [w, h]
+        img = self.img
+        patch = 8
+        corners = [img[0:patch, 0:patch], img[0:patch, w - patch:w],
+                   img[h - patch:h, 0:patch], img[h - patch:h, w - patch:w]]
+        grey = np.median(np.array([q.reshape(-1, 3).mean(axis=0) for q in corners]), axis=0)
+        tol = float(self.auto_tol_spin.value())
+        left, right, vs = [], [], []
+        for v in np.linspace(0.0, 1.0, self.TARGET_BOX_ROWS):
+            a = TL + v * (BL - TL)
+            b = TR + v * (BR - TR)
+            n = max(64, int(np.hypot(*(b - a))))
+            ts = np.linspace(0.0, 1.0, n)
+            xs = a[0] + ts * (b[0] - a[0])
+            ys = a[1] + ts * (b[1] - a[1])
+            ix = np.clip(xs.astype(np.int32), 0, w - 1)
+            iy = np.clip(ys.astype(np.int32), 0, h - 1)
+            ng = np.abs(img[iy, ix].astype(np.float32) - grey[None, :]).max(axis=1) > tol
+            # need 3 non-background samples in a row, so single noisy pixels do not count
+            ok = np.convolve(ng.astype(np.int32), np.ones(3, dtype=np.int32), "same") >= 3
+            hit = np.nonzero(ok)[0]
+            if hit.size < 2:
+                continue
+            left.append([xs[hit[0]], ys[hit[0]]])
+            right.append([xs[hit[-1]], ys[hit[-1]]])
+            vs.append(v)
+        if len(vs) < 3:
+            return [], ("The body outline could not be found between the box's top and "
+                        "bottom edge (background test: corners of the image).")
+        vs = np.array(vs)
+        return [{"name": "L", "src": np.array(left), "v": vs},
+                {"name": "R", "src": np.array(right), "v": vs}], ""
+
+    # --- Debug Curves ---
+    def debug_curves(self):
+        """Debug Curves button: write debug-curves.txt next to the loaded image
+        (or the working directory) with the numbered-dot curves and the
+        projected curves."""
+        if self.img is None:
+            self._fit_note = "Debug Curves: load an image first."
+            self.refresh_ratio()
+            return
+        try:
+            text = self._debug_curves_text()
+        except Exception:
+            import traceback
+            text = "debug-curves: the report could not be built.\n\n" + traceback.format_exc()
+        folder = getattr(self, "_image_dir", "") or os.getcwd()
+        path = os.path.join(folder, "debug-curves.txt")
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError:
+            path = os.path.join(os.getcwd(), "debug-curves.txt")
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            except OSError as e:
+                self._fit_note = "Debug Curves: could not write the file (%s)" % e
+                self.refresh_ratio()
+                return
+        self._fit_note = "Debug curves saved to:\n" + path
+        self.refresh_ratio()
+
+    def _debug_curves_text(self):
+        import datetime
+        c = self.canvas
+        h, w = self.img.shape[:2]
+        raw = self._raw_strength()
+        profile = self._make_profile()
+        n_iter = self._n_iter()
+        curve = c.curve_mode
+        L = []
+        add = L.append
+
+        def xy(a):
+            return "%9.2f %9.2f" % (a[0], a[1])
+
+        def cum(poly):
+            if len(poly) < 2:
+                return np.zeros(len(poly))
+            return np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(poly, axis=0).T))])
+
+        add("waist-pull debug-curves")
+        add("generated : " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        add("image     : %s  (%d x %d px)" % (getattr(self, "_image_stem", "") or "(unnamed)", w, h))
+        add("method    : " + ("Curve pull (two curves)" if curve else "Box squeeze (original)"))
+        add("slider    : %d / 1000" % self.strength_slider.value())
+        add("max pull  : %.3f" % self.strength_max.value())
+        add("raw strength = slider/1000 * max pull = %.5f" % raw)
+        if curve:
+            add("pull amount at the narrowest line (fraction closed) = %.4f"
+                % (PULL_CAP * float(np.tanh(raw / PULL_CAP))))
+        add("passes    : %d" % n_iter)
+        add("profile   : %s, exponent %.2f" % (PROFILES[self.profile_combo.currentIndex()][0],
+                                               self.profile_exp.value()))
+        add("Coordinates are image pixels (x right, y down). Numbered dots use the")
+        add("numbers shown on screen (1-based).")
+        add("")
+
+        tc = self.compute_target_curves()
+
+        if curve:
+            wh = np.array([w, h], dtype=np.float64)
+            A = c.curve_pts_px("A")
+            B = c.curve_pts_px("B")
+            T = np.array(c.c_top, dtype=np.float64) * wh
+            H = np.array(c.c_hip, dtype=np.float64) * wh
+            wp = c.waist_points_px()
+            wr = c.curve_ratio_values()
+            add("== Settings (curve pull) ==")
+            add("reach beyond curves        : %.0f %%" % (c.c_reach * 100.0))
+            add("edge hold outside curves   : %.0f %%" % (c.c_hold * 100.0))
+            rig = self._curve_rig()
+            if rig is not None:
+                den = max(rig.Lend, 1e-9)
+                add("T/H body limits (A)      : T %.3f  H %.3f  (0 = top end, 1 = hip end)"
+                    % (rig.LtA / den, rig.LhA / den))
+                add("T/H body limits (B)      : T %.3f  H %.3f"
+                    % (rig.LtB / den, rig.LhB / den))
+            add("circle-X position on narrowest line : %.3f  (0 = curve A end, 1 = curve B end)"
+                % c.narrowest_bias())
+            ovr = self._parsed_overrides()
+            if ovr:
+                nm = {"A": "B", "B": "O"}
+                add("override curves            : %s   strength %.2f (pancake strength, 0-1)" % (
+                    ", ".join("%s%d-%s%d" % (nm[s], i + 1, nm[s], j + 1) for s, i, j in ovr),
+                    self._override_strength()))
+            else:
+                add("override curves            : none")
+            mags = c.magnifier_entries()
+            if mags:
+                add("pull magnifiers            : %s" % ", ".join(
+                    "%s%d x%g" % ("B" if which == "A" else "O", i + 1, m)
+                    for which, i, m in mags))
+            add("T dots (no pull above)     : %s | %s   width %.2f" % (
+                xy(T[0]).strip(), xy(T[1]).strip(), float(np.linalg.norm(T[1] - T[0]))))
+            add("H dots (hip)               : %s | %s   width %.2f" % (
+                xy(H[0]).strip(), xy(H[1]).strip(), float(np.linalg.norm(H[1] - H[0]))))
+            if wp is not None:
+                add("narrowest line             : %s | %s   length %.2f" % (
+                    xy(wp[0]).strip(), xy(wp[1]).strip(), float(np.linalg.norm(wp[1] - wp[0]))))
+            add("waist/hip = %.4f   waist/top = %.4f   (as displayed)" % (wr[2], wr[4]))
+            add("target WHR                 : %.2f  (the projected curve is fitted to this)"
+                % (self.target_whr_slider.value() / 100.0))
+            fit = getattr(self, "_target_fit_raw", None)
+            if fit is not None:
+                smax = max(self.strength_max.value(), 1e-9)
+                add("projected curve fitted at  : raw pull %.4f (%.0f%% of max pull %.3f)"
+                    % (fit, 100.0 * min(max(fit, 0.0), smax) / smax, smax))
+            add("")
+
+            allp = np.vstack([A, B])
+            moved, _ok = self._track_points(allp, raw, profile, n_iter, w, h)
+            mA, mB = moved[:len(A)], moved[len(A):]
+            pairs = c.sorted_pairs()
+            partA = {i: [] for i in range(len(A))}
+            partB = {j: [] for j in range(len(B))}
+            for ia, ib in pairs:
+                partA[ia].append(ib + 1)
+                partB[ib].append(ia + 1)
+            for name, P, M, part in (("A", A, mA, partA), ("B", B, mB, partB)):
+                add("== Numbered dots, curve %s (%d dots) ==" % (name, len(P)))
+                add("   #       x         y         u        v   paired with |   proj. x    proj. y"
+                    "        dx        dy")
+                for i in range(len(P)):
+                    pw = ",".join(str(q) for q in part[i]) or "-"
+                    add("%4d %s  %8.5f %8.5f  %-11s | %s  %9.2f %9.2f" % (
+                        i + 1, xy(P[i]), P[i][0] / w, P[i][1] / h, pw, xy(M[i]),
+                        M[i][0] - P[i][0], M[i][1] - P[i][1]))
+                add("")
+            add("== Pull lines (A# - B#): length before / after the pull ==")
+            wpair = c.waist_pair()
+            for k, (ia, ib) in enumerate(pairs):
+                l0 = float(np.linalg.norm(A[ia] - B[ib]))
+                l1 = float(np.linalg.norm(mA[ia] - mB[ib]))
+                add("%3d: A%-3d - B%-3d  %9.2f -> %9.2f   x%.3f%s" % (
+                    k + 1, ia + 1, ib + 1, l0, l1, l1 / l0 if l0 > 1e-9 else 0.0,
+                    "   <- narrowest" if (ia, ib) == wpair else ""))
+            add("")
+        else:
+            TL = np.array(c.corner_TL) * [w, h]
+            TR = np.array(c.corner_TR) * [w, h]
+            BL = np.array(c.corner_BL) * [w, h]
+            BR = np.array(c.corner_BR) * [w, h]
+            add("== Settings (box squeeze) ==")
+            add("box corners TL/TR/BR/BL    : %s | %s | %s | %s" % (
+                xy(TL).strip(), xy(TR).strip(), xy(BR).strip(), xy(BL).strip()))
+            add("circle-X (centre)          : %s" % xy(np.array([c.center_u * w, c.center_v * h])).strip())
+            add("pull mode / falloff        : %s / %s" % (self.pull_mode_combo.currentText(),
+                                                           self.falloff_combo.currentText()))
+            wr = c.ratio_values()
+            add("waist/hip = %.4f   (as displayed)" % wr[2])
+            add("There are no numbered dots or T dots in the box method; the 'actual'")
+            add("outline is the body silhouette found on rows between the box's top and")
+            add("bottom edge (first / last pixel that differs from the corner background).")
+            add("")
+
+        if tc is None:
+            add("== Projected curve ==")
+            add("none: " + (getattr(self, "_target_why", "") or "no outline available"))
+            return "\n".join(L) + "\n"
+
+        add("== Actual curve and projected curve ==")
+        add("Both are sampled at the same points: 'actual' = before the pull, 'projected'")
+        add("= where that point ends up (the dotted white line on screen).")
+        if curve:
+            add("(Curve pull: the projected curve is fitted to the target WHR shown above.)")
+        add("")
+        for s in tc["sides"]:
+            src, dst = s["src"], s["dst"]
+            disp = np.hypot(*(dst - src).T)
+            cs, cd = cum(src), cum(dst)
+            if curve:
+                add("-- side %s: from T to H, %d samples --" % (s["name"], len(src)))
+                add("T dot used: %s   H dot used: %s" % (xy(s["T"]).strip(), xy(s["H"]).strip()))
+                add("   i  dot-pos |    actual x    actual y |  projected x  projected y |"
+                    "       dx        dy  |move| | arc actual / projected")
+            else:
+                add("-- side %s (%s outline), %d rows --" % (
+                    s["name"], "left" if s["name"] == "L" else "right", len(src)))
+                add("   i     v   |    actual x    actual y |  projected x  projected y |"
+                    "       dx        dy  |move| | arc actual / projected")
+            for i in range(len(src)):
+                lead = ("%7.3f" % (s["param"][i] + 1.0)) if curve else ("%6.3f" % s["v"][i])
+                add("%4d %s | %s | %s | %9.2f %9.2f %7.2f | %9.2f %9.2f" % (
+                    i, lead, xy(src[i]), xy(dst[i]), dst[i][0] - src[i][0],
+                    dst[i][1] - src[i][1], disp[i], cs[i], cd[i]))
+            add("length actual %.2f   length projected %.2f   mean move %.2f   max move %.2f "
+                "(at sample %d)" % (cs[-1], cd[-1], float(disp.mean()), float(disp.max()),
+                                    int(np.argmax(disp))))
+            add("")
+
+        if not curve:
+            L_, R_ = tc["sides"]
+            add("-- width of the outline per row (right - left, along the row) --")
+            add("   i     v |   before     after    ratio")
+            for i in range(len(L_["src"])):
+                w0 = float(np.linalg.norm(R_["src"][i] - L_["src"][i]))
+                w1 = float(np.linalg.norm(R_["dst"][i] - L_["dst"][i]))
+                add("%4d %.3f | %9.2f %9.2f   %.3f" % (i, L_["v"][i], w0, w1,
+                                                       w1 / w0 if w0 > 1e-9 else 0.0))
+            add("")
+        return "\n".join(L) + "\n"
+
     def _on_protect_changed(self, value):
         self.canvas.protect_r_norm = value / 1000.0
         self.canvas.update()
@@ -2279,8 +4879,37 @@ class WarpEditor(QMainWindow):
         self.canvas.update()
 
     def _on_pancake_strength_changed(self, value):
-        self.canvas.pancake_strength = value / 100.0
+        # Curve pull: the slider spans 0..1 over its full range (it drives
+        # the override-curve flatten strength). Box squeeze: 0..20, as before
+        # (the pancake warp needs the headroom).
+        if self.canvas.curve_mode:
+            self.canvas.pancake_strength = value / 2000.0
+        else:
+            self.canvas.pancake_strength = value / 100.0
+        self._update_pancake_label()
         self.canvas.update()
+
+    def _update_pancake_label(self):
+        """'Pancake strength (yellow -> slash): #.##' — the effective
+        strength, two decimals (box squeeze can reach into the tens)."""
+        self.pancake_label.setText(
+            "Pancake strength (yellow -> slash): %.2f"
+            % float(getattr(self.canvas, "pancake_strength", 0.0)))
+
+    def _sync_pancake_slider(self):
+        """Position the Pancake strength slider for the current mode so it
+        represents the stored strength (curve pull: 0..1 across the slider,
+        box squeeze: 0..20). Signals are blocked: switching modes must not
+        change the stored value, only the slider's meaning."""
+        s = float(getattr(self.canvas, "pancake_strength", 0.0))
+        sl = self.pancake_strength_slider
+        sl.blockSignals(True)
+        if self.canvas.curve_mode:
+            sl.setValue(int(round(min(max(s, 0.0), 1.0) * 2000.0)))
+        else:
+            sl.setValue(int(round(min(max(s, 0.0), 20.0) * 100.0)))
+        sl.blockSignals(False)
+        self._update_pancake_label()
 
     def _on_pancake_toggled(self, checked):
         self.canvas.push_enabled = checked
@@ -2373,6 +5002,13 @@ class WarpEditor(QMainWindow):
         self.refresh_ratio()
 
     def keyPressEvent(self, ev):
+        if self.canvas.curve_mode and self.canvas.c_state != 0:
+            if ev.key() in (Qt.Key_Return, Qt.Key_Enter):
+                self.canvas.curve_finish()
+                return
+            if ev.key() == Qt.Key_Escape:
+                self.canvas.curve_cancel()
+                return
         if ev.key() == Qt.Key_Escape and self.canvas.manual_mode != 0:
             self.canvas.manual_mode = 0
             self.canvas.manual_cursor = None
@@ -2397,9 +5033,16 @@ class WarpEditor(QMainWindow):
 
     def _on_target_whr_changed(self, value):
         self.target_whr_label.setText(f"target = {value/100.0:.2f}")
+        # Curve pull: the projected curve is fitted to this ratio; repaint so
+        # the dotted preview follows the slider live.
+        self.canvas.update()
 
     def refresh_ratio(self):
-        waist_px, hip_px, ratio = self.canvas.ratio_values()
+        if self.canvas.curve_mode:
+            waist_px, hip_px, ratio, top_px, wtr = self.canvas.curve_ratio_values()
+        else:
+            waist_px, hip_px, ratio = self.canvas.ratio_values()
+            top_px, wtr = 0.0, 0.0
         v_box = self.canvas.center_v_in_box(
             self.canvas.img_w, self.canvas.img_h)
         # Flip so the displayed value is 0 at the hips and 1 at the underarms.
@@ -2407,8 +5050,15 @@ class WarpEditor(QMainWindow):
         text = (
             f"waist/hip = {ratio:.3f}\n"
             f"(waist: {waist_px:.0f} px, hip: {hip_px:.0f} px)\n"
-            f"Center-X vertical height = {v_center:.2f}"
         )
+        if self.canvas.curve_mode:
+            text += (
+                f"waist/top = {wtr:.3f}\n"
+                f"(top: {top_px:.0f} px)\n"
+                + self._curve_info_line()
+            )
+        else:
+            text += f"Center-X vertical height = {v_center:.2f}"
         note = getattr(self, "_fit_note", "")
         if note:
             text += "\n" + note
@@ -2438,6 +5088,8 @@ class WarpEditor(QMainWindow):
         if timer is not None and timer.isActive():
             timer.stop()
 
+        self.canvas.curve_clear()
+
         # Clear any previous manual Center-X selection.
         self.canvas.manual_mode = 0
         self.canvas.manual_p1 = None
@@ -2464,6 +5116,7 @@ class WarpEditor(QMainWindow):
             return
         self.result = None
         self._fit_note = ""
+        self.canvas.c_moved = None
         self.canvas.set_image(self.img)
         self.refresh_ratio()
 
@@ -2493,7 +5146,7 @@ class WarpEditor(QMainWindow):
         canvas."""
         strength = base_strength * strength_max
         profile = self._make_profile()
-        n_iter = self.iter_spin.value()
+        n_iter = self._n_iter()
 
         out = self.img
         for _ in range(n_iter):
@@ -2510,6 +5163,8 @@ class WarpEditor(QMainWindow):
         pts are the two pixels whose motion defines the waist: for Manual
         they are exactly the two points you clicked; for the automatic
         finders, the ends of the waist line the finder found."""
+        if self.canvas.curve_mode:
+            return self._curve_baseline()
         h, w = self.img.shape[:2]
         if method == CENTER_METHODS[4]:
             if self.canvas.manual_p1 is None or self.canvas.manual_p2 is None:
@@ -2541,7 +5196,7 @@ class WarpEditor(QMainWindow):
         h, w = self.img.shape[:2]
         moved, ok = self._track_points(
             base["pts"], (k / 1000.0) * strength_max, self._make_profile(),
-            self.iter_spin.value(), w, h)
+            self._n_iter(), w, h)
         if ok:
             waist_px = float(np.linalg.norm(moved[1] - moved[0]))
             return waist_px / base["hip"], waist_px, moved
@@ -2677,7 +5332,9 @@ class WarpEditor(QMainWindow):
         # Snap the top black waist dots onto where the waist pixels ended up.
         # The Manual line you defined is left exactly as it was.
         moved = res.get("moved")
-        if moved is not None:
+        if self.canvas.curve_mode:
+            snapped = True          # update_result() already marked the moved line
+        elif moved is not None:
             snapped = self.canvas.snap_waist_dots_to_points(moved[0], moved[1])
         else:
             snapped = self.canvas.snap_waist_dots_to_measured(
@@ -2797,6 +5454,9 @@ class WarpEditor(QMainWindow):
         that end up there, or None if the box is degenerate. _warp_once
         renders with it, and _track_points inverts it, so the two always
         agree exactly."""
+
+        if self.canvas.curve_mode:
+            return self._curve_maps(X, Y, w, h, strength, profile)
 
         TLx = self.canvas.corner_TL[0] * w; TLy = self.canvas.corner_TL[1] * h
         TRx = self.canvas.corner_TR[0] * w; TRy = self.canvas.corner_TR[1] * h
@@ -2958,6 +5618,18 @@ class WarpEditor(QMainWindow):
 
         return src_x, src_y
 
+    def _edge_clean(self, img, strength):
+        """Reduce smudged waist edges after a strong pull.
+        Mild unsharp mask; amount scales with pull strength."""
+        if img is None or strength < 0.35:
+            return img
+        # Cap so we do not over-sharpen mild pulls.
+        amt = float(min(0.85, 0.25 + 0.55 * min(strength / 3.0, 1.0)))
+        # Slightly wider blur = cleaner recovery of silhouette edges.
+        blur = cv2.GaussianBlur(img, (0, 0), 1.25)
+        out = cv2.addWeighted(img, 1.0 + amt, blur, -amt, 0)
+        return out
+
     def _warp_once(self, src, strength, profile):
         h, w = src.shape[:2]
         X, Y = np.meshgrid(np.arange(w, dtype=np.float32),
@@ -2966,13 +5638,32 @@ class WarpEditor(QMainWindow):
         if maps is None:
             return src.copy()
         src_x, src_y = maps
-        return cv2.remap(
-            src,
-            src_x.astype(np.float32),
-            src_y.astype(np.float32),
-            interpolation=cv2.INTER_LANCZOS4,
-            borderMode=cv2.BORDER_REPLICATE
-        )
+        # For strong curve pulls, supersample the remap then downscale —
+        # this keeps the compressed silhouette edge much cleaner.
+        use_ss = self.canvas.curve_mode and strength >= 0.6
+        if use_ss:
+            scale = 2
+            map_x = cv2.resize(src_x.astype(np.float32), (w * scale, h * scale),
+                               interpolation=cv2.INTER_LINEAR)
+            map_y = cv2.resize(src_y.astype(np.float32), (w * scale, h * scale),
+                               interpolation=cv2.INTER_LINEAR)
+            # Maps are in source-pixel coords of the original; scale them for
+            # the upscaled sampling grid only affects destination density.
+            hi = cv2.remap(
+                src, map_x, map_y,
+                interpolation=cv2.INTER_LANCZOS4,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            out = cv2.resize(hi, (w, h), interpolation=cv2.INTER_AREA)
+        else:
+            out = cv2.remap(
+                src,
+                src_x.astype(np.float32),
+                src_y.astype(np.float32),
+                interpolation=cv2.INTER_LANCZOS4,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+        return self._edge_clean(out, strength)
 
     def _pancake_maps(self, X, Y, w, h):
         """The pancake pass as a backward map (see _warp_maps). Returns None
@@ -3015,6 +5706,8 @@ class WarpEditor(QMainWindow):
             u = u - du
             v = v - dv
         inside = (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)
+        if self.canvas.curve_mode:
+            inside = self._curve_inside_mask(X, Y)
 
         Yx = self.canvas.push_u  * w
         Yy = self.canvas.push_v  * h
@@ -3128,9 +5821,12 @@ class WarpEditor(QMainWindow):
             m = self._warp_maps(X, Y, w, h, strength, profile)
             return (X, Y) if m is None else m
 
-        for _ in range(n_iter):
-            P, ok = self._inverse_points(warp_fn, P)
-            ok_all = ok_all and ok
+        if self.canvas.curve_mode:
+            P = self._curve_track(P, strength, profile)       # exact, one pass
+        else:
+            for _ in range(n_iter):
+                P, ok = self._inverse_points(warp_fn, P)
+                ok_all = ok_all and ok
 
         if self.canvas.push_enabled and self.canvas.push2_enabled:
             def pan_fn(X, Y):
@@ -3149,7 +5845,7 @@ class WarpEditor(QMainWindow):
         strength = base_strength * self.strength_max.value()
 
         profile = self._make_profile()
-        n_iter = self.iter_spin.value()
+        n_iter = self._n_iter()
 
         out = self.img
         for _ in range(n_iter):
@@ -3158,6 +5854,8 @@ class WarpEditor(QMainWindow):
         out = self._pancake_pass(out)
 
         self.result = out
+        if self.canvas.curve_mode:
+            self._update_curve_moved(strength)
         self.canvas.set_image(out)
         self.refresh_ratio()
 
